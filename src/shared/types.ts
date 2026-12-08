@@ -685,7 +685,8 @@ export interface ChudApi {
     suggest(query: string): Promise<string[]>;
     album(id: string): Promise<YtAlbumPage>;
     artist(id: string): Promise<YtArtistPage>;
-    mix(videoId: string): Promise<YtMix>;
+    /** avoid: the previous mix's videoIds ("New mix": another draw, see shared/mix.ts). */
+    mix(videoId: string, avoid?: string[]): Promise<YtMix>;
     /** Artists hidden from searches and mixes (newest first), and changing that list. */
     hiddenArtists(): Promise<HiddenArtist[]>;
     hideArtist(a: { id: string | null; name: string }): Promise<HiddenArtist[]>;

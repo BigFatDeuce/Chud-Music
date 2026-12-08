@@ -4,6 +4,7 @@ import type { Track, YtAlbumItem, YtAlbumPage, YtArtistItem, YtArtistPage, YtMix
 import type { MusicLink } from '@shared/links';
 import { tr } from '@shared/i18n';
 import { isHidden } from './yt-hidden';
+import { drawMix } from '@shared/mix';
 
 // YouTube Music public catalogue through InnerTube (youtubei.js, unofficial: the user chose
 // "Option B"). No account, no cookies, no player/stream data: only metadata, and playback
@@ -176,14 +177,28 @@ export function artist(id: string): Promise<YtArtistPage> {
   });
 }
 
-export function mix(videoId: string): Promise<YtMix> {
+async function radio(videoId: string): Promise<{ playlistId: string; tracks: Track[] }> {
+  const panel: Node = await (await yt()).music.getUpNext(videoId, true);
+  const items: Node[] = (panel.contents ?? []).map((c: Node) => (c.type === 'PlaylistPanelVideoWrapper' ? c.primary : c)).filter((c: Node) => c?.type === 'PlaylistPanelVideo');
+  return { playlistId: panel.playlist_id ?? `RDAMVM${videoId}`, tracks: compact(items.map((i) => songToTrack(i))) };
+}
+
+/** YouTube Music's radio for the seed; with `avoid` (the previous mix: "New mix"), a list drawn
+ *  from that radio and the radios of 3 of its tracks, so it changes each time (shared/mix.ts). */
+export function mix(videoId: string, avoid?: string[]): Promise<YtMix> {
   return guard(async () => {
-    const panel: Node = await (await yt()).music.getUpNext(videoId, true);
-    const items: Node[] = (panel.contents ?? []).map((c: Node) => (c.type === 'PlaylistPanelVideoWrapper' ? c.primary : c)).filter((c: Node) => c?.type === 'PlaylistPanelVideo');
+    const near = await radio(videoId);
+    let tracks = near.tracks;
+    if (avoid) {
+      const seed = tracks.find((t) => t.videoId === videoId);
+      const others = tracks.filter((t) => t.videoId !== videoId).sort(() => Math.random() - 0.5).slice(0, 3);
+      const far = (await Promise.allSettled(others.map((t) => radio(t.videoId!)))).flatMap((r) => (r.status === 'fulfilled' ? r.value.tracks : []));
+      if (seed) tracks = drawMix(seed, tracks, far, avoid, Math.max(tracks.length, 50));
+    }
     // the seed stays (it was chosen), hidden artists leave the rest of the mix
     const hidden = isHidden();
-    const tracks = compact(items.map((i) => songToTrack(i))).filter((t) => t.videoId === videoId || !hidden({ artistId: t.ytArtistId, artist: t.artist }));
-    return { playlistId: panel.playlist_id ?? `RDAMVM${videoId}`, tracks };
+    tracks = tracks.filter((t) => t.videoId === videoId || !hidden({ artistId: t.ytArtistId, artist: t.artist }));
+    return { playlistId: near.playlistId, tracks };
   });
 }
 

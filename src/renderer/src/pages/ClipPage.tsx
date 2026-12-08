@@ -13,6 +13,7 @@ import { thumbUrl } from '@/components/CoverArt';
 import placeholderVideo from '@/assets/clip-placeholder.mp4';
 import { tr } from '@shared/i18n';
 import { clipFull } from '@shared/yt-place';
+import { extOf, VIDEO_PICTURE } from '@shared/audio-formats';
 
 // The video clip tab: what is playing, big, with its lyrics beside it (or under it, "Large").
 //  • YouTube: the official player itself is laid over the stage (the same element as in the
@@ -159,7 +160,47 @@ function TapeVideo({ playing }: { playing: boolean }) {
   );
 }
 
+/** The picture of a video file, muted: the sound is the engine's (EQ, crossfade…), the picture
+ *  follows its position and speed. Null when the file has no picture Chromium can show. */
+function VideoPicture({ path, playing, onNone }: { path: string; playing: boolean; onNone: () => void }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const v = ref.current;
+    if (!v) return;
+    const sync = () => {
+      const at = engine.currentTime;
+      v.playbackRate = engine.local.speed;
+      if (Math.abs(v.currentTime - at) > 0.3) v.currentTime = at;
+      if (playing && v.paused) void v.play().catch(() => {});
+      else if (!playing && !v.paused) v.pause();
+    };
+    sync();
+    const id = setInterval(sync, 250);
+    return () => clearInterval(id);
+  }, [playing, path]);
+  return (
+    <video
+      ref={ref}
+      className="clip-video"
+      // = fileUrl() in main/protocol.ts; the file is allowed there once it plays
+      src={`chud-media://file/${encodeURIComponent(path)}`}
+      muted
+      playsInline
+      preload="auto"
+      onError={onNone}
+      onLoadedMetadata={(e) => e.currentTarget.videoWidth === 0 && onNone()}
+    />
+  );
+}
+
 function LocalStage({ track, playing }: { track: Track; playing: boolean }) {
+  const [noPicture, setNoPicture] = useState<string | null>(null);
+  const path = track.path;
+  if (path && VIDEO_PICTURE.has(extOf(path)) && noPicture !== path) return <VideoPicture path={path} playing={playing} onNone={() => setNoPicture(path)} />;
+  return <CoverStage track={track} playing={playing} />;
+}
+
+function CoverStage({ track, playing }: { track: Track; playing: boolean }) {
   const artist = mainArtist(track);
   const [picture, setPicture] = useState<{ for: string; url: string | null } | null>(null);
   useEffect(() => {

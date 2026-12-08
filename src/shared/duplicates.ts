@@ -32,7 +32,7 @@ export interface DupTrack {
 const fold = (s: string) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().trim();
 const ext = (path: string | undefined) => (path ?? '').split('.').pop()?.toLowerCase() ?? '';
 
-const VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'mkv', 'mov', 'avi']);
+const VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'mkv', 'mov', 'avi', '3gp', 'flv', 'wmv', 'mpg', 'mpeg', 'm2ts', 'mts', 'vob', 'ogv']); // = VIDEO_EXTENSIONS (no import here)
 const LOSSLESS_EXT = new Set(['flac', 'wav', 'aiff', 'aif', 'aifc', 'alac', 'wv', 'ape', 'tta', 'dsf']);
 const LOSSLESS_CODEC = /^(flac|alac|pcm|wavpack|monkey|tta|dsd|aiff)|lossless/i;
 

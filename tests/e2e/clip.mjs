@@ -172,6 +172,17 @@ try {
   });
   t.check('9:16: the badges and the lyrics button show under the title', compact.compact && compact.shown && compact.under && compact.lyrics, JSON.stringify(compact));
   await win.screenshot({ path: join(shots, 'compact-badges.png') });
+  // …and the clip tab, beside mode: the effect buttons stay above the lyrics (they ran over them)
+  await win.locator('.tab:has-text("Clip vidéo")').first().click();
+  await sleep(800);
+  const narrowClip = await win.evaluate(() => {
+    const fx = document.querySelector('.clip-fx')?.getBoundingClientRect();
+    const ly = document.querySelector('.clip-lyrics')?.getBoundingClientRect();
+    const st = document.querySelector('.clip-stage')?.getBoundingClientRect();
+    return fx && ly && st && { fxBottom: Math.round(fx.bottom), lyricsTop: Math.round(ly.top), stageBottom: Math.round(st.bottom), fxTop: Math.round(fx.top) };
+  });
+  t.check('9:16 clip tab: effect buttons under the video, lyrics under them', !!narrowClip && narrowClip.fxTop >= narrowClip.stageBottom - 1 && narrowClip.lyricsTop >= narrowClip.fxBottom - 1, JSON.stringify(narrowClip));
+  await win.screenshot({ path: join(shots, 'clip-narrow.png') });
 
   // ── Signal skin
   await win.evaluate(() => window.chud.settings.set({ skin: 'signal', effects: 'full' }));

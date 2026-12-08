@@ -117,6 +117,13 @@ try {
   t.check('"Démarrer le mix" opens YouTube Music’s radio in a tab', !!mixTab && mixCount >= 10, `${mixCount} rows rendered`);
   const mixPlays = await waitFor(async () => (await win.locator('.play-btn[aria-label="Pause"]').count()) === 1 && (await elapsed(win)) >= 1, 30000);
   t.check('the mix plays from the seed', !!mixPlays, await npTitle(win));
+  // "Nouveau mix": another draw around the same seed, not YouTube's same list again
+  const mixTitles = () => win.locator(".page .tl-body .tl-row .t-title").allInnerTexts();
+  const before = await mixTitles();
+  await win.locator('.list-hero-actions button:has-text("Nouveau mix")').click();
+  const changed = await waitFor(async () => { const now = await mixTitles(); return now.length >= 10 && now.join('|') !== before.join('|') ? now : null; }, 30000);
+  const same = changed ? changed.filter((x) => before.includes(x)).length : -1;
+  t.check('"Nouveau mix": a different list, same seed first', !!changed && changed[0] === before[0] && same < changed.length * 0.8, `${same} of ${changed?.length} titles already there`);
   await win.screenshot({ path: join(out, '06-mix.png') });
 
   await win.locator('button[aria-label="Suivant"]').click();

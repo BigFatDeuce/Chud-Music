@@ -19,6 +19,7 @@ import { adblockNeeded, adblockStatus, checkLists, initAdblock, setAdblockEnable
 import { checkForUpdates, currentVersion, downloadUpdate, initUpdater, installUpdate, openReleases, setAutoCheck, updateStatus } from './updater';
 import { checkFiles } from './tracks';
 import { captureMainErrors, log, logsDir } from './log';
+import { integrateDesktop } from './linux-desktop';
 import { thumbarState, updateThumbar, type ThumbarState } from './thumbar';
 import { mediaKeysStatus, registerMediaKeys, unregisterMediaKeys } from './mediakeys';
 import { getLyrics } from './lyrics';
@@ -59,6 +60,10 @@ if (QUIET) {
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
   app.commandLine.appendSwitch('disable-renderer-backgrounding');
 }
+// Linux: cookies are encrypted with a basic key instead of the desktop's keyring. Chromium asks
+// KWallet / the Secret Service at startup, and a disabled or locked wallet makes it wait for the
+// D-Bus timeouts (up to a minute on KDE); nothing secret is kept here (no account).
+if (process.platform === 'linux') app.commandLine.appendSwitch('password-store', 'basic');
 // HTML-in-canvas (drawElementImage) for the Canvas UI effects; without it they fall back to plain HTML.
 app.commandLine.appendSwitch('enable-blink-features', 'CanvasDrawElement');
 
@@ -105,6 +110,8 @@ function start(): void {
   });
 
   app.whenReady().then(() => {
+    log('info', 'main', `ready after ${Math.round(process.uptime() * 1000)} ms`);
+    if (app.isPackaged) integrateDesktop();
     openDatabase();
     applyLanguage();
     // the interface asks for it synchronously, before any of its code runs
@@ -171,6 +178,7 @@ function createWindow(): BrowserWindow {
   });
   if (saved?.maximized) win.maximize();
   win.once('ready-to-show', () => {
+    log('info', 'main', `window ready after ${Math.round(process.uptime() * 1000)} ms`);
     if (!QUIET) return win.show();
     // invisible and click-through: rendered and testable, but the user never sees or hits it.
     // CHUD_TEST_SHOW keeps it visible (still muted, unfocused, click-through) for compositors
@@ -350,7 +358,7 @@ function registerIpc(launch: LaunchQueue, getWin: () => BrowserWindow | null): v
   ipcMain.handle('yt:suggest', (_e, q: string) => youtube.suggest(q));
   ipcMain.handle('yt:album', (_e, id: string) => youtube.album(id));
   ipcMain.handle('yt:artist', (_e, id: string) => youtube.artist(id));
-  ipcMain.handle('yt:mix', (_e, videoId: string) => youtube.mix(videoId));
+  ipcMain.handle('yt:mix', (_e, videoId: string, avoid?: unknown) => youtube.mix(videoId, Array.isArray(avoid) ? avoid.filter((v): v is string => typeof v === 'string').slice(0, 500) : undefined));
   ipcMain.handle('yt:link', (_e, link: MusicLink) => youtube.link(link));
   ipcMain.handle('yt:match', (_e, track: WantedTrack) => youtube.match(track));
   ipcMain.handle('yt:find-artist', (_e, name: string) => youtube.findArtist(name));

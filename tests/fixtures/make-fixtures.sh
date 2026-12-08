@@ -35,3 +35,9 @@ make 262 30 aqua.png   "Verre Bleu"          "Aqua Glow"     "Lumières 2003"  1
 make 175 30 ""         "Média Classique"     "Player 2000"   "Rétro"          1 "Media Classique.wma"          -c:a wmav2
 q -f lavfi -i "$(song 294 25)" -c:a libmp3lame -map_metadata -1 -ac 2 "$OUT/Artiste Mystère - Sans Tags.mp3"
 echo "ok: $(ls "$OUT" | wc -l) files in $OUT"
+
+# Videos (tests/e2e/video.mjs): one Chromium shows, one it cannot demux (sound through FFmpeg)
+mkdir -p video
+src=(-f lavfi -i testsrc=size=320x240:rate=25:duration=12 -f lavfi -i sine=frequency=440:duration=12)
+q "${src[@]}" -c:v libx264 -crf 35 -preset veryfast -c:a aac -b:a 48k -metadata title="Mire H264" "video/Mire H264.mkv"
+q "${src[@]}" -c:v mpeg4 -vtag xvid -q:v 20 -c:a mp3 -b:a 48k -metadata title="Mire XviD" "video/Mire XviD.avi"

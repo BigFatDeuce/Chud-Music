@@ -238,10 +238,11 @@ export async function startMixOnline(track: Track): Promise<void> {
   await startMix(found);
 }
 
-export async function startMix(seed: Track): Promise<void> {
+/** avoid: the tracks of the mix being replaced ("New mix"), so the new one differs. */
+export async function startMix(seed: Track, avoid?: Track[]): Promise<void> {
   if (!seed.videoId) return;
   try {
-    const mix = await window.chud.youtube.mix(seed.videoId);
+    const mix = await window.chud.youtube.mix(seed.videoId, avoid?.flatMap((t) => (t.videoId ? [t.videoId] : [])));
     if (!mix.tracks.length) throw new Error(tr('yt.mixEmpty'));
     const tabId = useTabs.getState().openMix(seed, mix.tracks);
     usePlayer.getState().playFrom(tabId, tr('mix.title', { title: seed.title }), mix.tracks, 0);

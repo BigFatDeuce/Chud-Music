@@ -277,6 +277,10 @@ export class LocalEngine {
     return b.length ? b.end(b.length - 1) : 0;
   }
 
+  get speed(): number {
+    return this.rate;
+  }
+
   /** Playback speed, pitch kept (the browser's time-stretch); survives a change of file. */
   setRate(rate: number): void {
     if (rate !== this.rate) {

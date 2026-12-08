@@ -43,7 +43,7 @@ export function MixTabPage({ tab }: { tab: Extract<Tab, { kind: 'mix' }> }) {
             <button className="btn ghost" style={{ alignSelf: 'center' }} onClick={save}>
               <ListPlus size={16} /> {tr('pl.saveAs')}
             </button>
-            <button className="btn ghost" style={{ alignSelf: 'center' }} title={tr('mix.newHint')} onClick={() => void startMix(tab.seed)}>
+            <button className="btn ghost" style={{ alignSelf: 'center' }} title={tr('mix.newHint')} onClick={() => void startMix(tab.seed, tab.tracks)}>
               <RefreshCw size={16} /> {tr('mix.new')}
             </button>
           </div>
@@ -51,7 +51,7 @@ export function MixTabPage({ tab }: { tab: Extract<Tab, { kind: 'mix' }> }) {
       </motion.header>
       <TrackList tabId={tab.id} label={tab.title} tracks={tab.tracks} columns={['num', 'title', 'artist', 'album', 'duration']} />
       <p style={{ color: 'var(--text-2)', fontSize: 12, marginTop: 24 }}>
-        Cette liste est celle que YouTube Music propose pour « Démarrer le mix ». Cet onglet n’est pas une playlist : le fermer ne supprime rien.
+        Cette liste vient des mix de YouTube Music (« Nouveau mix » en tire une autre, proche du même morceau). Cet onglet n’est pas une playlist : le fermer ne supprime rien.
       </p>
     </PageScroll>
   );

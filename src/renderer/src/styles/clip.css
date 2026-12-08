@@ -145,6 +145,15 @@
 }
 
 /* a local file: its cover (or the artist's picture), over a blurred copy of itself */
+/* a video file's own picture, whole (black bars rather than cropping) */
+.clip-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
 .clip-art {
   position: absolute;
   inset: 0;
@@ -316,9 +325,17 @@
     animation: none !important;
   }
 }
-/* narrow windows: always one column */
+/* narrow windows: always one column, which grows and scrolls like "Large" (a fixed height made
+   the rows share it, and the effect buttons ran over the lyrics) */
 .app.compact .clip-body {
   grid-template-columns: minmax(0, 1fr);
+  flex: none;
+}
+.app.compact .clip-lyrics {
+  max-height: none;
+  overflow: visible;
+  mask-image: none;
+  padding: 8px 0 40px;
 }
 .app.compact .clip-page:not(.wide) {
   overflow-y: auto;
