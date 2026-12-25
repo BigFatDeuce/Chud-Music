@@ -1,11 +1,13 @@
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { backup as copyDatabase, DatabaseSync, type StatementSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { log } from './log';
 import { backupsDir, userDataDir } from './paths';
 
 // SQLite through Node's built-in driver (no native module to rebuild for Electron/Linux).
 // WAL + transactions keep playlists safe on a crash; every schema upgrade is preceded by a
-// full backup so an update can never cost the user their data.
+// full backup so an update can never cost the user their data. A copy is also made once a week,
+// and a database found damaged (disk error, power cut) is put aside and the last copy takes over.
 
 const MIGRATIONS: string[] = [
   // v1 — base schema
@@ -169,16 +171,18 @@ export function sql(text: string): StatementSync {
   return st;
 }
 
-/** Runs `fn` in a transaction; rolls back on error. */
+/** Runs `fn` in a transaction; rolls back on error. Called inside another one, it is part of it. */
 export function tx<T>(fn: () => T): T {
   const d = getDb();
+  if (d.isTransaction) return fn();
   d.exec('BEGIN');
   try {
     const r = fn();
     d.exec('COMMIT');
     return r;
   } catch (e) {
-    d.exec('ROLLBACK');
+    // (a full disk ends the transaction by itself: rolling back again would hide the real error)
+    if (d.isTransaction) d.exec('ROLLBACK');
     throw e;
   }
 }
@@ -201,10 +205,56 @@ export function fold(s: string): string {
 const KEEP_BACKUPS = 5;
 let db: DatabaseSync | null = null;
 
-export function openDatabase(): DatabaseSync {
-  const file = join(userDataDir(), 'chud.db');
+const databaseFile = () => join(userDataDir(), 'chud.db');
+
+/** The database was damaged: where it was put aside, and the date of the copy that replaces it. */
+export interface Recovery {
+  damaged: string;
+  backup: Date | null;
+}
+
+/** Opens the database. When it is damaged, the last good copy takes over (or an empty one). */
+export function openDatabase(): Recovery | null {
+  const file = databaseFile();
+  try {
+    // (an empty file with copies next to it: cut short by a crash, not a first start)
+    if (statSync(file, { throwIfNoEntry: false })?.size === 0 && backups().length) throw new Damaged('empty file');
+    open(file);
+    return null;
+  } catch (e) {
+    closeDatabase();
+    if (!isDamaged(e)) throw e;
+    log('error', 'main', `database damaged (${e instanceof Error ? e.message : String(e)})`);
+  }
+  // put aside, never deleted: someone may be able to read more of it than we can
+  const damaged = `${file}.damaged-${stamp()}`;
+  for (const part of ['', '-wal', '-shm']) if (existsSync(file + part)) renameSync(file + part, damaged + part);
+  for (const copy of backups()) {
+    try {
+      copyFileSync(copy.path, file);
+      open(file);
+      const { quick_check: state } = getDb().prepare('PRAGMA quick_check(1)').get() as { quick_check: string };
+      if (state !== 'ok') throw new Damaged(state);
+      log('warn', 'main', `database replaced by the copy ${copy.path}`);
+      return { damaged, backup: new Date(copy.at) };
+    } catch (e) {
+      log('warn', 'main', `copy not usable: ${copy.path} (${e instanceof Error ? e.message : String(e)})`);
+      closeDatabase();
+      for (const part of ['', '-wal', '-shm']) rmSync(file + part, { force: true }); // our own copy of it
+    }
+  }
+  open(file);
+  return { damaged, backup: null };
+}
+
+class Damaged extends Error {}
+/** SQLITE_CORRUPT or SQLITE_NOTADB; anything else (disk full, no permission, locked) may pass. */
+const isDamaged = (e: unknown) => e instanceof Damaged || [11, 26].includes(((e as { errcode?: number }).errcode ?? 0) & 0xff);
+const stamp = () => new Date().toISOString().replace(/[:.]/g, '-');
+
+function open(file: string): void {
   const existed = existsSync(file);
-  db = new DatabaseSync(file);
+  db = new DatabaseSync(file, { timeout: 3000 }); // (a backup program may be reading it)
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;');
   db.function('fold', { deterministic: true }, (s) => fold(String(s ?? '')));
 
@@ -224,30 +274,69 @@ export function openDatabase(): DatabaseSync {
     }
   }
   db.exec(WATCH_TRACKS);
-  return db;
 }
 
 // Which tracks changed since the interface last asked (library.ts, changes()): it is sent those,
 // never the whole library again. Kept by the database itself, so no write can be forgotten;
 // temporary: it is empty at each start, when the interface reads everything.
 const WATCHED = ['path', 'file_size', 'title', 'artist', 'album', 'album_artist', 'duration_sec', 'codec', 'cover_ref', 'available', 'added_at', 'last_played_at', 'play_count', 'in_library', 'track_no', 'disc_no', 'year', 'genre'];
+// Not "INSERT OR IGNORE": under a statement that settles its own conflicts (ON CONFLICT … DO
+// UPDATE), SQLite drops that clause inside the triggers. The second change of a track failed, and
+// the whole scan with it.
+const note = (id: string): string => `BEGIN INSERT INTO changed_tracks SELECT ${id} WHERE NOT EXISTS (SELECT 1 FROM changed_tracks WHERE id = ${id}); END;`;
 const WATCH_TRACKS = `
   CREATE TEMP TABLE changed_tracks (id TEXT PRIMARY KEY) WITHOUT ROWID;
-  CREATE TEMP TRIGGER tracks_in AFTER INSERT ON main.tracks BEGIN INSERT OR IGNORE INTO changed_tracks VALUES (NEW.id); END;
-  CREATE TEMP TRIGGER tracks_out AFTER DELETE ON main.tracks BEGIN INSERT OR IGNORE INTO changed_tracks VALUES (OLD.id); END;
-  CREATE TEMP TRIGGER tracks_up AFTER UPDATE ON main.tracks WHEN ${WATCHED.map((c) => `OLD.${c} IS NOT NEW.${c}`).join(' OR ')}
-    BEGIN INSERT OR IGNORE INTO changed_tracks VALUES (NEW.id); END;
-  CREATE TEMP TRIGGER covers_in AFTER INSERT ON main.found_covers BEGIN INSERT OR IGNORE INTO changed_tracks VALUES (NEW.track_id); END;
-  CREATE TEMP TRIGGER covers_up AFTER UPDATE ON main.found_covers BEGIN INSERT OR IGNORE INTO changed_tracks VALUES (NEW.track_id); END;
-  CREATE TEMP TRIGGER covers_out AFTER DELETE ON main.found_covers BEGIN INSERT OR IGNORE INTO changed_tracks VALUES (OLD.track_id); END;
+  CREATE TEMP TRIGGER tracks_in AFTER INSERT ON main.tracks ${note('NEW.id')}
+  CREATE TEMP TRIGGER tracks_out AFTER DELETE ON main.tracks ${note('OLD.id')}
+  CREATE TEMP TRIGGER tracks_up AFTER UPDATE ON main.tracks WHEN ${WATCHED.map((c) => `OLD.${c} IS NOT NEW.${c}`).join(' OR ')} ${note('NEW.id')}
+  CREATE TEMP TRIGGER covers_in AFTER INSERT ON main.found_covers ${note('NEW.track_id')}
+  CREATE TEMP TRIGGER covers_up AFTER UPDATE ON main.found_covers ${note('NEW.track_id')}
+  CREATE TEMP TRIGGER covers_out AFTER DELETE ON main.found_covers ${note('OLD.track_id')}
 `;
 
+/** Every copy of the database, the most recent first. */
+function backups(): { path: string; at: number; weekly: boolean }[] {
+  return readdirSync(backupsDir())
+    .filter((f) => /^chud-.*\.db$/.test(f))
+    .map((f) => ({ path: join(backupsDir(), f), at: statSync(join(backupsDir(), f)).mtimeMs, weekly: f.startsWith('chud-weekly') }))
+    .sort((a, b) => b.at - a.at);
+}
+
+/** Before a schema upgrade. */
 function backup(d: DatabaseSync, version: number): void {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const target = join(backupsDir(), `chud-v${version}-${stamp}.db`);
+  const target = join(backupsDir(), `chud-v${version}-${stamp()}.db`);
   d.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
-  const old = readdirSync(backupsDir()).filter((f) => f.endsWith('.db')).sort().reverse().slice(KEEP_BACKUPS);
-  for (const f of old) rmSync(join(backupsDir(), f), { force: true });
+  for (const old of backups().filter((b) => !b.weekly).slice(KEEP_BACKUPS)) rmSync(old.path, { force: true });
+}
+
+// Two of them: a database damaged unnoticed is copied as it is, and must not replace the last good copy.
+const WEEKLY = 'chud-weekly.db';
+const WEEKLY_BEFORE = 'chud-weekly-before.db';
+const WEEK = 7 * 24 * 3600 * 1000;
+
+let copying: Promise<void> | null = null;
+/** The weekly copy being made, if any: the database is not closed under it. */
+export const backupDone = (): Promise<void> => copying ?? Promise.resolve();
+
+/** Once a week: one more copy, in the background (off the main thread, a few pages at a time). */
+export function weeklyBackup(): Promise<void> {
+  return (copying ??= copyOnce().finally(() => (copying = null)));
+}
+
+async function copyOnce(): Promise<void> {
+  const target = join(backupsDir(), WEEKLY);
+  const last = statSync(target, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  if (Math.abs(Date.now() - last) < WEEK) return;
+  const part = `${target}.part`;
+  try {
+    rmSync(part, { force: true });
+    await copyDatabase(getDb(), part, { rate: 200 });
+    if (last) renameSync(target, join(backupsDir(), WEEKLY_BEFORE));
+    renameSync(part, target);
+    log('info', 'main', 'weekly copy of the database made');
+  } catch (e) {
+    log('warn', 'main', `weekly copy of the database: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 export function kvGet<T>(key: string): T | null {

@@ -3,6 +3,7 @@ import { usePlaylists } from '@/store/playlists';
 import { OPENED_TAB, useTabs } from '@/store/tabs';
 import { toast, useToasts } from '@/store/toasts';
 import { probeWithProgress, runTask } from '@/store/tasks';
+import { MAX_OPENED } from '@shared/audio-formats';
 import { tr } from '@shared/i18n';
 
 // Entry points for files arriving from Explorer, drag & drop or the Open dialog.
@@ -19,9 +20,16 @@ const NO_AUDIO = { kind: 'error' as const, title: tr('open.noAudio'), body: tr('
  *  double-clicks on a slow computer do not pile up as many offers). */
 let offer: { id: number; n: number; first: number } | null = null;
 
+/** The music files among these files and folders. */
+async function expand(raw: string[]): Promise<string[]> {
+  const paths = await window.chud.files.expand(raw);
+  if (paths.length >= MAX_OPENED) toast({ kind: 'error', title: tr('files.tooMany', { n: MAX_OPENED }), body: tr('files.tooManyText') });
+  return paths;
+}
+
 export async function openPaths(raw: string[], origin: OpenOrigin): Promise<void> {
   // a dropped folder can hold thousands of files: say so while it is walked
-  const paths = await runTask(tr('open.searching'), () => window.chud.files.expand(raw));
+  const paths = await runTask(tr('open.searching'), () => expand(raw));
   if (!paths.length) {
     toast(NO_AUDIO);
     return;
@@ -65,7 +73,7 @@ export async function addPathsToPlaylist(playlistId: number, raw: string[]): Pro
   const name = usePlaylists.getState().list.find((p) => p.id === playlistId)?.name ?? tr('common.playlist');
   await runTask(tr('open.addingTo', { name }), async (update) => {
     update({ label: tr('open.searching') });
-    const paths = await window.chud.files.expand(raw);
+    const paths = await expand(raw);
     if (!paths.length) {
       toast(NO_AUDIO);
       return;

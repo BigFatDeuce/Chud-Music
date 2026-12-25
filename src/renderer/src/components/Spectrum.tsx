@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { engine } from '@/audio/engine';
 import { usePlayer } from '@/store/player';
 import { useSettings } from '@/store/settings';
@@ -6,7 +6,7 @@ import { spectrumFeed, type SpectrumFeed } from '@shared/yt-place';
 
 // Winamp-style mini spectrum analyser fed by the real audio graph. It only animates while
 // music plays, the window is visible and effects are on — otherwise it draws once and sleeps.
-// With reduced effects it draws 30 times a second instead of at the screen's rate.
+// It draws about 60 times a second (whatever the screen's rate), 30 with reduced effects.
 
 const BARS = 22;
 
@@ -15,8 +15,17 @@ export function Spectrum() {
   const status = usePlayer((s) => s.status);
   const effects = useSettings((s) => s.effects);
   const skin = useSettings((s) => s.skin);
+  // its size on this screen; '' when a narrow window hides it (responsive.css): nothing runs then
+  const [size, setSize] = useState('');
+  useEffect(() => {
+    const canvas = ref.current!;
+    const observer = new ResizeObserver(() => setSize(canvas.clientWidth ? `${canvas.clientWidth}x${canvas.clientHeight}@${window.devicePixelRatio}` : ''));
+    observer.observe(canvas, { box: 'device-pixel-content-box' });
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
+    if (!size) return;
     const canvas = ref.current!;
     const g = canvas.getContext('2d')!;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -32,27 +41,40 @@ export function Spectrum() {
     const segH = 3 * dpr;
 
     const segs = Math.floor(h / segH);
-    const lit = new Int32Array(BARS);
-    // grouped by colour and by row (one alpha per row): a few dozen canvas state changes per
-    // frame instead of one per segment
-    const draw = (levels: Float32Array) => {
-      g.clearRect(0, 0, w, h);
-      for (let i = 0; i < BARS; i++) lit[i] = Math.round(levels[i]! * segs);
-      g.fillStyle = dim;
-      g.globalAlpha = 0.5;
-      for (let s = 0; s < segs; s++) {
-        const y = h - (s + 1) * segH + dpr;
-        for (let i = 0; i < BARS; i++) if (s >= lit[i]!) g.fillRect(i * (bw + gap), y, bw, segH - dpr);
-      }
-      g.fillStyle = fg;
-      for (let s = 0; s < segs; s++) {
-        g.globalAlpha = 0.55 + (0.45 * s) / segs;
-        const y = h - (s + 1) * segH + dpr;
-        for (let i = 0; i < BARS; i++) if (s < lit[i]!) g.fillRect(i * (bw + gap), y, bw, segH - dpr);
-      }
-      g.globalAlpha = 1;
+    // All the segments, unlit and (below) lit, drawn once. Each frame copies the bars that changed
+    // from there: two pictures a bar, instead of a rectangle a segment.
+    const [W, H] = [canvas.width, canvas.height];
+    const below = H + 2;
+    const looks = new OffscreenCanvas(Math.max(1, W), below + H);
+    const l = looks.getContext('2d')!;
+    for (let s = 0; s < segs; s++) {
+      const y = h - (s + 1) * segH + dpr;
       for (let i = 0; i < BARS; i++) {
-        if (peaks[i]! > 0.02) g.fillRect(i * (bw + gap), h - Math.round(peaks[i]! * segs) * segH, bw, dpr * 1.5);
+        l.fillStyle = dim;
+        l.globalAlpha = 0.5;
+        l.fillRect(i * (bw + gap), y, bw, segH - dpr);
+        l.fillStyle = fg;
+        l.globalAlpha = 0.55 + (0.45 * s) / segs;
+        l.fillRect(i * (bw + gap), below + y, bw, segH - dpr);
+      }
+    }
+    const segments = looks.transferToImageBitmap();
+    g.fillStyle = fg;
+    const shown = new Int16Array(BARS * 2).fill(-2);
+    const draw = (levels: Float32Array) => {
+      for (let i = 0; i < BARS; i++) {
+        const lit = Math.round(levels[i]! * segs);
+        const peak = peaks[i]! > 0.02 ? Math.round(peaks[i]! * segs) : -1;
+        if (shown[i * 2] === lit && shown[i * 2 + 1] === peak) continue;
+        shown[i * 2] = lit;
+        shown[i * 2 + 1] = peak;
+        const x = Math.floor(i * (bw + gap) + 1e-6);
+        const width = Math.ceil(i * (bw + gap) + bw - 1e-6) - x;
+        const top = Math.max(0, Math.ceil(h - lit * segH));
+        g.clearRect(x, 0, width, H);
+        if (top > 0) g.drawImage(segments, x, 0, width, top, x, 0, width, top);
+        if (top < H) g.drawImage(segments, x, below + top, width, H - top, x, top, width, H - top);
+        if (peak >= 0) g.fillRect(i * (bw + gap), h - peak * segH, bw, dpr * 1.5);
       }
     };
 
@@ -67,13 +89,25 @@ export function Spectrum() {
       return;
     }
 
-    let raf = 0;
+    let stop = () => {};
+    /**
+     * Next frame. With reduced effects a timer: the screen's rate would keep the window at work.
+     * Only a screen frame comes with its own time, steadier than the clock read when it is drawn.
+     */
+    const again = (f: (now?: number) => void) => {
+      if (effects === 'reduced') {
+        const id = setTimeout(f, 1000 / 30);
+        stop = () => clearTimeout(id);
+      } else {
+        const id = requestAnimationFrame(f);
+        stop = () => cancelAnimationFrame(id);
+      }
+    };
     const levels = new Float32Array(BARS);
-    const minGap = effects === 'reduced' ? 1000 / 30 - 2 : 0;
     let lastDraw = 0;
-    /** Skip this frame? (hidden window, or too soon at the reduced rate) */
+    /** Skip this frame? (hidden window, or too soon: a screen faster than 60 Hz) */
     const skip = (now: number) => {
-      if (document.hidden || now - lastDraw < minGap) return true;
+      if (document.hidden || now - lastDraw < 13) return true;
       lastDraw = now;
       return false;
     };
@@ -89,13 +123,13 @@ export function Spectrum() {
         const wave = 0.5 + 0.5 * Math.sin(t * speed[i]! + phase[i]!) * Math.sin(t * 0.7 * speed[i]! + phase[i]! * 1.7);
         return Math.min(1, (0.18 + 0.5 * wave + beat * (1 - i / BARS) * 0.6) * tilt) * 255;
       };
-      let shown: SpectrumFeed = 'off';
+      let feeding: SpectrumFeed = 'off';
       const loop = (now = performance.now()) => {
-        raf = requestAnimationFrame(loop);
+        again(loop);
         if (skip(now)) return;
         const l = engine.youtube.levels;
         const f = feed();
-        if (f !== shown) canvas.dataset.feed = shown = f;
+        if (f !== feeding) canvas.dataset.feed = feeding = f;
         const t = now / 1000;
         if (!l) {
           // a beat every 0.4–0.75 s, fading quickly
@@ -114,12 +148,12 @@ export function Spectrum() {
         draw(levels);
       };
       loop();
-      return () => cancelAnimationFrame(raf);
+      return () => stop();
     }
     const analyser = engine.analyser!;
     const nyquist = analyser.context.sampleRate / 2;
     const loop = (now = performance.now()) => {
-      raf = requestAnimationFrame(loop);
+      again(loop);
       if (skip(now)) return;
       analyser.getByteFrequencyData(bins);
       for (let i = 0; i < BARS; i++) {
@@ -137,8 +171,8 @@ export function Spectrum() {
       draw(levels);
     };
     loop();
-    return () => cancelAnimationFrame(raf);
-  }, [status, effects, skin]);
+    return () => stop();
+  }, [status, effects, skin, size]);
 
   return (
     <div className="spectrum lcd-screen" aria-hidden>

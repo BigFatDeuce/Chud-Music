@@ -1,7 +1,7 @@
 import { app, shell } from 'electron';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import electronUpdater from 'electron-updater';
+import type { AppUpdater } from 'electron-updater';
 import { sha512File, UPDATE_PUBLIC_KEY, verifyUpdate } from './update-signature';
 import type { UpdateStatus } from '@shared/types';
 import { updateMachine, updateState, type UpdateEvent, type UpdatePhase } from '@shared/machines';
@@ -23,7 +23,6 @@ export const RELEASES_URL = `https://github.com/${OWNER}/${REPO}/releases`;
 const API_LATEST = process.env.CHUD_RELEASES_API ?? `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
 const CHECK_EVERY = 6 * 3600 * 1000;
 
-const { autoUpdater } = electronUpdater;
 let notify: (s: UpdateStatus) => void = () => {};
 // Development runs report Electron's own version: read ours from package.json there.
 export const currentVersion = (): string => {
@@ -34,6 +33,8 @@ export const currentVersion = (): string => {
     return app.getVersion();
   }
 };
+/** How the app introduces itself to the open services it asks (radio directory, stations, lyrics). */
+export const USER_AGENT = `ChudMusic/${currentVersion()} (+https://github.com/${OWNER}/${REPO})`;
 const status: UpdateStatus = { state: 'idle', current: currentVersion(), version: null, notes: null, progress: 0, error: null, checkedAt: null, inApp: false, releaseUrl: RELEASES_URL };
 // Where the updater is: the states and the events each one takes are the table of
 // shared/machines.ts. `status.state` (what the interface shows) follows from it.
@@ -75,7 +76,7 @@ async function checkViaApi(): Promise<void> {
   if (!res.ok) throw new Error(tr('upd.githubStatus', { status: String(res.status) }));
   const r = (await res.json()) as { tag_name?: string; name?: string; body?: string; html_url?: string; draft?: boolean; prerelease?: boolean };
   const version = (r.tag_name ?? r.name ?? '').replace(/^v/, '');
-  if (version && newer(version, status.current)) go('FOUND', { version, notes: r.body ?? null, inApp: false, releaseUrl: r.html_url ?? RELEASES_URL, checkedAt: Date.now(), error: null });
+  if (version && newer(version, status.current)) go('FOUND', { version, notes: r.body ?? null, inApp: false, releaseUrl: r.html_url?.startsWith(`${RELEASES_URL}/`) ? r.html_url : RELEASES_URL, checkedAt: Date.now(), error: null });
   else go('NOT_FOUND', { checkedAt: Date.now(), error: null });
 }
 
@@ -87,7 +88,7 @@ export function checkForUpdates(): Promise<void> {
     try {
       if (inAppPossible()) {
         try {
-          const r = await autoUpdater.checkForUpdates();
+          const r = await (await inAppUpdater()).checkForUpdates();
           const v = r?.updateInfo.version;
           if (v && newer(v, status.current)) {
             feedFile = basename(new URL(r.updateInfo.files[0]?.url ?? r.updateInfo.path, 'https://x/').pathname);
@@ -137,7 +138,7 @@ export async function downloadUpdate(): Promise<void> {
   if (!go('DOWNLOAD', { progress: 0, error: null })) return;
   let files: string[];
   try {
-    files = await autoUpdater.downloadUpdate();
+    files = await (await inAppUpdater()).downloadUpdate();
   } catch (e) {
     go('DOWNLOAD_FAILED', { error: tr('upd.downloadFailed', { error: e instanceof Error ? e.message : String(e) }), inApp: false });
     return;
@@ -160,29 +161,37 @@ export async function downloadUpdate(): Promise<void> {
 
 /** Quits, runs the installer (same folder, data untouched) and restarts Chud Music. */
 export function installUpdate(): void {
-  if (status.state === 'downloaded') autoUpdater.quitAndInstall(false, true);
+  if (status.state === 'downloaded') void inAppUpdater().then((u) => u.quitAndInstall(false, true));
 }
 
 export function openReleases(): void {
   void shell.openExternal(status.releaseUrl);
 }
 
+let updater: Promise<AppUpdater> | null = null;
+/** electron-updater, loaded for the first check only (a start does not need it). */
+function inAppUpdater(): Promise<AppUpdater> {
+  return (updater ??= import('electron-updater').then(({ default: { autoUpdater } }) => {
+    autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = false; // the user decides when
+    autoUpdater.allowPrerelease = false;
+    autoUpdater.logger = null;
+    // Tests point the updater at a local feed instead of GitHub.
+    if (process.env.CHUD_UPDATE_FEED) {
+      autoUpdater.setFeedURL({ provider: 'generic', url: process.env.CHUD_UPDATE_FEED });
+      autoUpdater.logger = console;
+    }
+    // failures are reported through the promises above; without a listener, an 'error' event
+    // would be thrown in the main process
+    autoUpdater.on('error', (e) => log('warn', 'updates', e instanceof Error ? e.message : String(e)));
+    autoUpdater.on('download-progress', (p) => go('PROGRESS', { progress: Math.round(p.percent) }));
+    // the download ends in downloadUpdate(), once the signature is checked (not on 'update-downloaded')
+    return autoUpdater;
+  }));
+}
+
 export function initUpdater(onStatus: (s: UpdateStatus) => void, autoCheck: boolean): void {
   notify = onStatus;
-  autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = false; // the user decides when
-  autoUpdater.allowPrerelease = false;
-  autoUpdater.logger = null;
-  // Tests point the updater at a local feed instead of GitHub.
-  if (process.env.CHUD_UPDATE_FEED) {
-    autoUpdater.setFeedURL({ provider: 'generic', url: process.env.CHUD_UPDATE_FEED });
-    autoUpdater.logger = console;
-  }
-  // failures are reported through the promises above; without a listener, an 'error' event
-  // would be thrown in the main process
-  autoUpdater.on('error', (e) => log('warn', 'updates', e instanceof Error ? e.message : String(e)));
-  autoUpdater.on('download-progress', (p) => go('PROGRESS', { progress: Math.round(p.percent) }));
-  // the download ends in downloadUpdate(), once the signature is checked (not on 'update-downloaded')
   setAutoCheck(autoCheck, 8000);
 }
 

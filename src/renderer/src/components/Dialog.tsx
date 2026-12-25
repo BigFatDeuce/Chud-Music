@@ -7,18 +7,20 @@ type DialogSpec =
   | { kind: 'prompt'; title: string; label?: string; initial?: string; confirm?: string; resolve: (v: string | null) => void }
   | { kind: 'confirm'; title: string; body?: string; confirm?: string; danger?: boolean; resolve: (v: boolean) => void };
 
-const useDialog = create<{ spec: DialogSpec | null }>(() => ({ spec: null }));
+/** The first is on screen; one asked meanwhile waits for its turn (each gets its answer). */
+const useDialog = create<{ queue: DialogSpec[] }>(() => ({ queue: [] }));
+const ask = (spec: DialogSpec) => useDialog.setState((s) => ({ queue: [...s.queue, spec] }));
 
 export function prompt(o: { title: string; label?: string; initial?: string; confirm?: string }): Promise<string | null> {
-  return new Promise((resolve) => useDialog.setState({ spec: { kind: 'prompt', ...o, resolve } }));
+  return new Promise((resolve) => ask({ kind: 'prompt', ...o, resolve }));
 }
 
 export function confirm(o: { title: string; body?: string; confirm?: string; danger?: boolean }): Promise<boolean> {
-  return new Promise((resolve) => useDialog.setState({ spec: { kind: 'confirm', ...o, resolve } }));
+  return new Promise((resolve) => ask({ kind: 'confirm', ...o, resolve }));
 }
 
 export function DialogHost() {
-  const spec = useDialog((s) => s.spec);
+  const spec = useDialog((s) => s.queue[0] ?? null);
   const [value, setValue] = useState('');
   const input = useRef<HTMLInputElement>(null);
 
@@ -30,10 +32,10 @@ export function DialogHost() {
   }, [spec]);
 
   const close = (ok: boolean) => {
-    if (!spec) return;
+    if (!spec || useDialog.getState().queue[0] !== spec) return; // answered already
+    useDialog.setState((s) => ({ queue: s.queue.slice(1) }));
     if (spec.kind === 'prompt') spec.resolve(ok && value.trim() ? value.trim() : null);
     else spec.resolve(ok);
-    useDialog.setState({ spec: null });
   };
 
   return (

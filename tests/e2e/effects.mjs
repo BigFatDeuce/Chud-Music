@@ -43,8 +43,30 @@ try {
     return typeof c.getContext('2d').drawElementImage === 'function' && typeof c.requestPaint === 'function';
   });
   t.check('HTML-in-canvas is enabled', support);
+  // (it waits for the window's first image: a few seconds on a slow graphics card)
+  await win.waitForFunction(() => document.querySelectorAll('.living-cover-frame canvas').length === 2, null, { timeout: 10000 }).catch(() => {});
   t.check('idle living cover runs the VHS effect', (await win.locator('.living-cover-frame canvas').count()) === 2);
   await win.locator('.living-cover').screenshot({ path: join(out, 'vhs-idle.png') });
+
+  // skin Signal, nothing playing: the logo in ASCII is really drawn (a canvas alone may stay empty)
+  await win.evaluate(() => window.chudTest.settings.getState().set({ skin: 'signal' }));
+  let lit = 0;
+  for (const end = Date.now() + 15000; Date.now() < end && lit < 500; await sleep(400)) {
+    const png = (await win.locator('.living-cover-frame').screenshot({ path: join(out, 'signal-idle.png') })).toString('base64');
+    lit = await win.evaluate(async (src) => {
+      const img = new Image();
+      img.src = src;
+      await img.decode();
+      const g = Object.assign(document.createElement('canvas'), { width: img.width, height: img.height }).getContext('2d');
+      g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, img.width, img.height).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 90) n++;
+      return n;
+    }, `data:image/png;base64,${png}`);
+  }
+  t.check('Signal: the logo turns as ASCII while nothing plays', lit >= 500, `${lit} lit pixels`);
+  await win.evaluate(() => window.chudTest.settings.getState().set({ skin: 'nocturne' }));
 
   // two covered files opened like an Explorer double-click: "Fichiers ouverts" tab, autoplay (nothing was playing)
   await secondInstance(profile, join(music, 'Fractale.flac'), join(music, '01 - Minuit Chrome.mp3'));

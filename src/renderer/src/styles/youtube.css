@@ -175,6 +175,22 @@
   color: var(--text-2);
   font-size: 12px;
 }
+.link-stopped {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 10px 0 2px;
+  color: var(--text-1);
+}
+.link-stopped span {
+  flex: 1;
+  min-width: 200px;
+}
+.link-stopped svg {
+  flex: none;
+  color: var(--accent);
+}
 .link-progress {
   position: relative;
   width: min(320px, 100%);

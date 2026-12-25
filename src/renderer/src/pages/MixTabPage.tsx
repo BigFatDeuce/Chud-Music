@@ -51,7 +51,7 @@ export function MixTabPage({ tab }: { tab: Extract<Tab, { kind: 'mix' }> }) {
       </motion.header>
       <TrackList tabId={tab.id} label={tab.title} tracks={tab.tracks} columns={['num', 'title', 'artist', 'album', 'duration']} />
       <p style={{ color: 'var(--text-2)', fontSize: 12, marginTop: 24 }}>
-        Cette liste vient des mix de YouTube Music (« Nouveau mix » en tire une autre, proche du même morceau). Cet onglet n’est pas une playlist : le fermer ne supprime rien.
+        {tr('mix.note')}
       </p>
     </PageScroll>
   );

@@ -1,6 +1,6 @@
 import { app, nativeImage, type BrowserWindow } from 'electron';
 import { join } from 'node:path';
-import { tr } from '@shared/i18n';
+import { getLang, tr } from '@shared/i18n';
 
 // Windows taskbar: previous / play-pause / next under the window's thumbnail (like Windows
 // Media Player). The interface reports the player state; clicks are sent back as commands.
@@ -14,10 +14,13 @@ export interface ThumbarState {
 const dir = () => (app.isPackaged ? join(process.resourcesPath, 'thumbar') : join(__dirname, '../../build/thumbar'));
 let icons: Record<'prev' | 'play' | 'pause' | 'next', Electron.NativeImage> | null = null;
 let last = '';
+let state: ThumbarState = { playing: false, enabled: false };
 
-export function updateThumbar(win: BrowserWindow, s: ThumbarState): void {
+/** Without a state: the language changed. */
+export function updateThumbar(win: BrowserWindow, s: ThumbarState = state): void {
+  state = s;
   if (process.platform !== 'win32' || win.isDestroyed()) return;
-  const key = `${s.playing}|${s.enabled}`;
+  const key = `${s.playing}|${s.enabled}|${getLang()}`;
   if (key === last) return;
   last = key;
   icons ??= {
@@ -36,4 +39,4 @@ export function updateThumbar(win: BrowserWindow, s: ThumbarState): void {
 }
 
 /** For tests: what the taskbar currently shows. */
-export const thumbarState = () => last;
+export const thumbarState = () => last.split('|').slice(0, 2).join('|');

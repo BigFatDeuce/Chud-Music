@@ -2,6 +2,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { readdir, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isAudioPath } from '@shared/audio-formats';
+import { linkFollower } from './follow-links';
 import { readFileMeta, type FileMeta } from './metadata';
 import { testOffline } from './netpath';
 
@@ -37,18 +38,26 @@ const PARSES_AT_ONCE = 4;
 
 /** Runs `fn` on every item pushed to it, at most `n` at a time; `idle()` waits for all of them. */
 function pool<T>(n: number, fn: (item: T) => Promise<void>) {
-  const queue: T[] = [];
+  // (a list read from `head` on, not shift(): that one moves every item left, 100,000 at a time)
+  let queue: T[] = [];
+  let head = 0;
   let running = 0;
   let waiters: (() => void)[] = [];
+  const left = () => queue.length - head;
   const pump = () => {
-    while (running < n && queue.length) {
+    while (running < n && left()) {
       running++;
-      void fn(queue.shift()!).finally(() => {
+      const item = queue[head++]!;
+      if (head > 1000 && head * 2 > queue.length) {
+        queue = queue.slice(head);
+        head = 0;
+      }
+      void fn(item).finally(() => {
         running--;
         pump();
       });
     }
-    if (!running && !queue.length) {
+    if (!running && !left()) {
       for (const w of waiters) w();
       waiters = [];
     }
@@ -59,9 +68,9 @@ function pool<T>(n: number, fn: (item: T) => Promise<void>) {
       pump();
     },
     get busy() {
-      return running > 0 || queue.length > 0;
+      return running > 0 || left() > 0;
     },
-    idle: () => new Promise<void>((r) => (running || queue.length ? waiters.push(r) : r())),
+    idle: () => new Promise<void>((r) => (running || left() ? waiters.push(r) : r())),
   };
 }
 
@@ -89,6 +98,7 @@ async function run(): Promise<void> {
   };
 
   const walk = async (targets: string[]) => {
+    const kindOf = linkFollower(targets);
     const parses = pool<string>(PARSES_AT_ONCE, async (path) => {
       try {
         // read first, then push: `batch.push(await …)` would pick the array before the await, and
@@ -136,7 +146,17 @@ async function run(): Promise<void> {
       for (const e of entries) {
         const p = join(dir, e.name);
         if (e.isDirectory()) dirs.push(p);
-        else if (e.isFile() && isAudioPath(p)) audio(p);
+        else if (e.isFile()) {
+          if (isAudioPath(p)) audio(p);
+        } else if (e.isSymbolicLink()) {
+          try {
+            const kind = await kindOf(p, e);
+            if (kind === 'dir') dirs.push(p);
+            else if (kind === 'file' && isAudioPath(p)) audio(p);
+          } catch {
+            denied.push(p); // leads nowhere for now (a drive that is away): what it held is kept
+          }
+        }
       }
     });
 

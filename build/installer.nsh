@@ -11,7 +11,13 @@
 
 !macro customInstall
   WriteRegStr HKCU "${CHUD_CAPS}" "ApplicationName" "Chud Music"
-  WriteRegStr HKCU "${CHUD_CAPS}" "ApplicationDescription" "Lecteur musical moderne et rétro"
+  Push $0
+  StrCpy $0 "Modern and retro music player"
+  ${if} $LANGUAGE == 1036
+    StrCpy $0 "Lecteur musical moderne et rétro"
+  ${endif}
+  WriteRegStr HKCU "${CHUD_CAPS}" "ApplicationDescription" "$0"
+  Pop $0
   WriteRegStr HKCU "${CHUD_CAPS}" "ApplicationIcon" "$INSTDIR\Chud Music.exe,0"
   !insertmacro chudAssoc "mp3"
   !insertmacro chudAssoc "flac"

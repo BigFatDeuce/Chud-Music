@@ -47,7 +47,7 @@ async function getJson(source: string, url: string): Promise<Json | null> {
   if (test === 'busy') throw new Busy(source);
   if (test === 'offline') throw new TypeError('net::ERR_INTERNET_DISCONNECTED');
   if (test === 'empty') return {};
-  const res = await net.fetch(url, { headers: { accept: 'application/json' } });
+  const res = await net.fetch(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(12_000) });
   if (res.status === 403 || res.status === 429 || res.status === 503) throw new Busy(source);
   if (!res.ok) return null;
   const body = (await res.json().catch(() => null)) as Json | null;

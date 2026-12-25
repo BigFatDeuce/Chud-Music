@@ -1,8 +1,7 @@
-import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { parseEbur128, type Loudness } from '@shared/replaygain';
 import { sql } from './db';
-import { ffmpegPath } from './ffmpeg';
+import { startFfmpeg } from './ffmpeg';
 import { localId } from './metadata';
 import { log } from './log';
 
@@ -91,11 +90,7 @@ function measure(path: string): Promise<Loudness> {
     () =>
       new Promise<Loudness>((resolve, reject) => {
         // the bundled FFmpeg only writes FLAC: written to its output, thrown away
-        const proc = spawn(
-          ffmpegPath(),
-          ['-hide_banner', '-nostats', '-i', path, '-vn', '-map_metadata', '-1', '-af', 'ebur128=peak=sample:framelog=verbose', '-c:a', 'flac', '-compression_level', '0', '-f', 'flac', '-'],
-          { windowsHide: true },
-        );
+        const proc = startFfmpeg(['-hide_banner', '-nostats', '-i', path, '-vn', '-map_metadata', '-1', '-af', 'ebur128=peak=sample:framelog=verbose', '-c:a', 'flac', '-compression_level', '0', '-f', 'flac', '-'], true);
         let err = '';
         proc.stdout.resume();
         proc.stderr.on('data', (d) => (err = (err + d).slice(-8000)));

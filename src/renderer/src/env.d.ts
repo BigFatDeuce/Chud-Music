@@ -2,6 +2,8 @@
 
 declare module 'butterchurn' {
   export interface Visualizer {
+    /** Drawn on out of the page, then copied to the canvas given. */
+    readonly gl: WebGL2RenderingContext;
     connectAudio(node: AudioNode): void;
     disconnectAudio(node: AudioNode): void;
     loadPreset(preset: object, blendTime?: number): Promise<void>;

@@ -11,10 +11,29 @@ const onVisibility = (cb: () => void) => {
 };
 const noop = () => () => {};
 
+// At the start, they wait for the first image of the window: making their shaders held it up.
+let started = false;
+const waiting = new Set<() => void>();
+const start = () => {
+  started = true;
+  for (const f of waiting) f();
+  waiting.clear();
+};
+new PerformanceObserver((_list, observer) => {
+  observer.disconnect();
+  start();
+}).observe({ type: 'paint', buffered: true });
+setTimeout(start, 3000);
+const onStart = (cb: () => void) => {
+  if (!started) waiting.add(cb);
+  return () => void waiting.delete(cb);
+};
+
 export function useCanvasFx(): boolean {
   const effects = useSettings((s) => s.effects);
   const visible = useSyncExternalStore(onVisibility, () => !document.hidden);
-  return effects === 'full' && visible;
+  const ready = useSyncExternalStore(onStart, () => started);
+  return effects === 'full' && visible && ready;
 }
 
 const fill: React.CSSProperties = { position: 'absolute', inset: 0, width: '100%', height: '100%' };

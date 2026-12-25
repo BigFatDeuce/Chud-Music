@@ -13,7 +13,7 @@ import { tr } from '@shared/i18n';
 // moment of the memory.
 
 interface RadioShiftState {
-  /** Where the current reading started (seconds since tuning in). */
+  /** The station's moment (seconds since tuning in) when the player's clock is at 0. */
   base: number;
   /** The station's memory, refreshed every second while a station plays. */
   win: RadioWindow | null;
@@ -30,8 +30,13 @@ export const useRadioShift = create<RadioShiftState>(() => ({ base: 0, win: null
 /** Below this delay the station counts as live (the player's own buffer, the server's burst). */
 export const LIVE_SLACK = 10;
 
-export const radioSrc = (t: Track, from: number) =>
-  `chud-media://radio/?u=${encodeURIComponent(t.streamUrl ?? '')}&k=${t.bitrate && t.bitrate > 0 ? t.bitrate : 0}&from=${from.toFixed(3)}`;
+/**
+ * `n`: every reading has an address of its own. Chromium keeps a stream that has ended, and plays
+ * it again when the same address comes back: a station tuned in again repeated its last minutes.
+ */
+let readings = 0;
+const radioSrc = (t: Track, from: number) =>
+  `chud-media://radio/?u=${encodeURIComponent(t.streamUrl ?? '')}&k=${t.bitrate && t.bitrate > 0 ? t.bitrate : 0}&from=${from.toFixed(3)}&n=${++readings}`;
 
 /** Where the person is in the station's memory now. */
 export function radioPos(): number {
@@ -42,8 +47,8 @@ export function radioPos(): number {
 export async function liveFrom(t: Track): Promise<number> {
   const w = await window.chud.radio.window();
   useRadioShift.setState({ win: w });
-  // another station is being recorded: saved before this one takes its place
-  if (w && w.url !== t.streamUrl && w.recording) void window.chud.radio.recordStop().then((r) => r && savedToast(r.path));
+  // another station (or this one before it was cut off) is being recorded: saved before a new connection takes its place
+  if (w?.recording && (w.url !== t.streamUrl || w.ended)) void window.chud.radio.recordStop().then((r) => r && savedToast(r.path));
   return w && w.url === t.streamUrl && !w.ended ? Math.max(w.start, w.end - 3) : 0;
 }
 
@@ -52,12 +57,19 @@ export async function liveFrom(t: Track): Promise<number> {
  * answered: false = given up meanwhile (another track, cancelled), nothing is loaded.
  */
 export async function playRadioFrom(t: Track, from: number | null, wanted?: () => boolean): Promise<void> {
-  const at = from === null ? await liveFrom(t) : Math.max(0, from);
+  const live = await liveFrom(t);
   if (wanted && !wanted()) return;
   const w = useRadioShift.getState().win;
-  useRadioShift.setState({ base: at, shifted: from !== null && !!w && w.url === t.streamUrl && w.end - at >= LIVE_SLACK });
+  // (a station cut off meanwhile is tuned in anew: its memory is gone)
+  const kept = from !== null && !!w && w.url === t.streamUrl && !w.ended;
+  const at = kept ? Math.max(0, from) : live;
+  useRadioShift.setState({ base: at, shifted: kept && w.end - at >= LIVE_SLACK });
   tuned = true;
-  await engine.loadLocal(radioSrc(t, at), 0);
+  const src = radioSrc(t, at);
+  const reading = readings;
+  await engine.loadLocal(src, 0);
+  // in the middle of an Ogg stream, the player's clock starts at the time written there, not at 0
+  if (tuned && reading === readings) useRadioShift.setState({ base: at - engine.currentTime });
 }
 
 /** Another source plays: the station's connection closes (a recording is saved first). */
@@ -72,6 +84,11 @@ export function closeRadio(): void {
 function savedToast(path: string): void {
   toast({ title: tr('radio.recSaved'), body: path.split(/[\\/]/).pop(), action: { label: tr('radio.recShow'), run: () => window.chud.shell.showInFolder(path) } });
 }
+
+// a recording that stops by itself (disk full, folder gone): said, the button follows
+window.chud.radio.onRecordFailed(({ path }) => {
+  toast({ kind: 'error', title: tr('radio.recStopped'), body: tr('radio.recStoppedText'), action: { label: tr('radio.recShow'), run: () => window.chud.shell.showInFolder(path) } });
+});
 
 export async function toggleRecording(t: Track): Promise<void> {
   const w = useRadioShift.getState().win;

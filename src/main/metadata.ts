@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { writeFileAtomic } from './atomic-write';
 import { guessFromFilename, localIdOf } from '@shared/filenames';
-import { basename, extname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 // Tag reading shared by the main process (files opened individually) and the library
 // scanner worker. No Electron imports here: this module also runs in a worker thread.

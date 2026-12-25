@@ -122,6 +122,22 @@ try {
   t.check('both off: everything stays', (await tracks()).length === n);
   offline(null);
   t.check('both back', await waitFor(async () => (await tracks()).every((x) => x.available)));
+
+  // ── a drive unplugged (not a share: watched, played from directly)
+  await app.close();
+  delete process.env.CHUD_TEST_NETWORK_FOLDERS;
+  ({ app, win } = await launch(profile));
+  await waitScanIdle(win);
+  const onDrive = (await of(A)).sort((x, y) => x.path.localeCompare(y.path));
+  await win.evaluate((x) => window.chudTest.player.getState().playFrom('section:library', 'T', x, 0), onDrive);
+  await waitFor(async () => (await player()).status === 'playing');
+  offline(A);
+  await win.evaluate(() => window.chudTest.player.getState().next());
+  await sleep(2500);
+  const unplugged = await player();
+  t.check('a drive unplugged: playback waits for it on that track', unplugged.status === 'loading' && unplugged.title === onDrive[1].title, JSON.stringify(unplugged));
+  offline(null);
+  t.check('plugged in again: it plays', await waitFor(async () => (await player()).status === 'playing' && (await player()).title === onDrive[1].title, 20_000), JSON.stringify(await player()));
 } catch (e) {
   t.check('no unexpected error', false, e.stack ?? String(e));
   await win?.screenshot({ path: join(shots, 'network-error.png') }).catch(() => {});

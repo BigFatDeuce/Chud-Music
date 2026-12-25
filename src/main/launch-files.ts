@@ -1,6 +1,9 @@
 import { readdir, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { isAudioPath } from '@shared/audio-formats';
+import { fileURLToPath } from 'node:url';
+import { isAudioPath, MAX_OPENED } from '@shared/audio-formats';
+import { locale } from '@shared/i18n';
+import { linkFollower } from './follow-links';
 
 // Files handed to us by Windows (double-click / "Open with") or by a second instance.
 // They are queued until the UI says it is ready, so nothing is lost during startup.
@@ -11,16 +14,25 @@ export function audioPathsFromArgv(argv: string[], cwd: string): string[] {
   return argv
     .slice(1)
     .filter((a) => !a.startsWith('-'))
-    .map((a) => resolve(cwd, a))
-    .filter((p) => isAudioPath(p));
+    .map((a) => argToPath(a, cwd))
+    .filter((p) => p !== null && isAudioPath(p)) as string[];
 }
 
-const MAX_EXPANDED = 5000;
+/** Linux desktops hand over addresses ("file:///home/me/My%20song.mp3") as well as paths. */
+function argToPath(arg: string, cwd: string): string | null {
+  if (!/^[a-z][a-z0-9+.-]+:\/\//i.test(arg)) return resolve(cwd, arg);
+  try {
+    return fileURLToPath(arg);
+  } catch {
+    return null; // another kind of address, or a file of another machine
+  }
+}
 
-/** Audio files stay as they are (not even stat'ed); folders are walked for audio files. */
+/** Audio files stay as they are (not even stat'ed); folders are walked for audio files, up to MAX_OPENED. */
 export async function expandPaths(paths: string[]): Promise<string[]> {
   const out: string[] = [];
-  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const collator = new Intl.Collator(locale(), { numeric: true, sensitivity: 'base' });
+  let kindOf = linkFollower([]);
   async function walk(dir: string): Promise<void> {
     let entries;
     try {
@@ -30,10 +42,11 @@ export async function expandPaths(paths: string[]): Promise<string[]> {
     }
     entries.sort((a, b) => collator.compare(a.name, b.name));
     for (const e of entries) {
-      if (out.length >= MAX_EXPANDED) return;
+      if (out.length >= MAX_OPENED) return;
       const p = join(dir, e.name);
-      if (e.isDirectory()) await walk(p);
-      else if (e.isFile() && isAudioPath(p)) out.push(p);
+      const kind = await kindOf(p, e).catch(() => 'other');
+      if (kind === 'dir') await walk(p);
+      else if (kind === 'file' && isAudioPath(p)) out.push(p);
     }
   }
   for (const p of paths) {
@@ -42,7 +55,9 @@ export async function expandPaths(paths: string[]): Promise<string[]> {
       continue;
     }
     const st = await stat(p).catch(() => null);
-    if (st?.isDirectory()) await walk(p);
+    if (!st?.isDirectory()) continue;
+    kindOf = linkFollower([p]);
+    await walk(p);
   }
   return out;
 }

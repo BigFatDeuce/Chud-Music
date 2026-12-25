@@ -4,6 +4,7 @@ import type { Track, WantedTrack, YtAlbumPage, YtArtistPage, YtLinkImport, YtSea
 import { parseMusicLink } from '@shared/links';
 import { usePlayer } from './player';
 import { useTabs } from './tabs';
+import { errorText } from '@/lib/format';
 import { toast } from './toasts';
 import { tr } from '@shared/i18n';
 
@@ -17,6 +18,8 @@ export interface LinkImport {
   url: string;
   data: YtLinkImport | null;
   error: string | null;
+  /** Why the lookup stopped before the end (no connection, YouTube refusing…): see resumeLink. */
+  stopped?: string | null;
   /** One entry per wanted track, in order: the match, null = not found, undefined = not looked up yet. */
   matches: (Track | null | undefined)[];
 }
@@ -62,7 +65,6 @@ export function trackArtist(t: Track): { id: string | null; name: string } | nul
   return t.source === 'youtube' && name ? { id: t.ytArtistId ?? null, name } : null;
 }
 
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': Error: /, '');
 let searchSeq = 0;
 
 export const useYouTube = create<YouTubeState>((set, get) => ({
@@ -121,7 +123,7 @@ export const useYouTube = create<YouTubeState>((set, get) => ({
       const result = await window.chud.youtube.search(q, type);
       if (seq === searchSeq) set({ result, searched: q, loading: false });
     } catch (e) {
-      if (seq === searchSeq) set({ error: message(e), loading: false, result: null });
+      if (seq === searchSeq) set({ error: errorText(e), loading: false, result: null });
     }
   },
 
@@ -131,11 +133,14 @@ export const useYouTube = create<YouTubeState>((set, get) => ({
     set({ loadingMore: true });
     try {
       const next = await window.chud.youtube.more(result.more);
+      const now = get().result;
+      // another search was made meanwhile: these belong to the one before
+      if (now?.more !== result.more) return set({ loadingMore: false });
       // same type by construction; merge pages
-      set({ result: { ...result, items: [...result.items, ...next.items], more: next.more } as YtSearchResult, loadingMore: false });
+      set({ result: { ...now, items: [...now.items, ...next.items], more: next.more } as YtSearchResult, loadingMore: false });
     } catch (e) {
       set({ loadingMore: false });
-      toast({ kind: 'error', title: tr('yt.moreFailed'), body: message(e) });
+      if (get().result?.more === result.more) toast({ kind: 'error', title: tr('yt.moreFailed'), body: errorText(e) });
     }
   },
 
@@ -145,7 +150,7 @@ export const useYouTube = create<YouTubeState>((set, get) => ({
     if (get().albums[id]) return;
     window.chud.youtube.album(id).then(
       (page) => set({ albums: { ...get().albums, [id]: page } }),
-      (e) => set({ pageError: message(e) }),
+      (e) => shows('album', id) && set({ pageError: errorText(e) }),
     );
   },
 
@@ -155,7 +160,7 @@ export const useYouTube = create<YouTubeState>((set, get) => ({
     if (get().artists[id]) return;
     window.chud.youtube.artist(id).then(
       (page) => set({ artists: { ...get().artists, [id]: page } }),
-      (e) => set({ pageError: message(e) }),
+      (e) => shows('artist', id) && set({ pageError: errorText(e) }),
     );
   },
 
@@ -182,7 +187,7 @@ export const useYouTube = create<YouTubeState>((set, get) => ({
         patch({ data, matches: data.tracks ?? data.wanted!.map(() => undefined) });
         if (data.wanted) void matchAll(id, data.wanted);
       },
-      (e) => patch({ error: message(e) }),
+      (e) => patch({ error: errorText(e) }),
     );
     return true;
   },
@@ -204,25 +209,68 @@ export const useYouTube = create<YouTubeState>((set, get) => ({
   },
 }));
 
-/** Looks the wanted tracks up on YouTube Music, 4 at a time, filling the list as they come. */
-async function matchAll(id: string, wanted: WantedTrack[]): Promise<void> {
-  let next = 0;
+/** Is this page the one on screen (not one that was left since)? */
+function shows(kind: 'album' | 'artist', id: string): boolean {
+  const v = useYouTube.getState().stack.at(-1);
+  return v?.kind === kind && v.id === id;
+}
+
+/**
+ * Looks tracks up on YouTube Music (the ones numbered in `todo`), 4 at a time; `got` receives each
+ * answer, null when no version is close enough. A track that gets no answer is asked for once more
+ * after a moment. If YouTube answered about others asked for later, this one counts as not found;
+ * if it answers nothing any more (no connection, refused for a while), the search stops there and
+ * throws why.
+ */
+async function matchEach(wanted: WantedTrack[], todo: number[], got: (i: number, found: Track | null) => void): Promise<void> {
+  const failed: { i: number; at: number; why: unknown }[] = [];
+  let answeredTo = 0; // when the latest question that got an answer was asked
+  const silent = () => failed.filter((f) => f.at >= answeredTo);
+  const ask = async (i: number) => {
+    const over = silent();
+    if (over.length >= 4) throw over[0]!.why;
+    const at = performance.now();
+    const found = await window.chud.youtube.match(wanted[i]!);
+    answeredTo = Math.max(answeredTo, at);
+    return found;
+  };
   const worker = async () => {
-    while (next < wanted.length) {
-      const i = next++;
-      const found = await window.chud.youtube.match(wanted[i]!).catch(() => null);
-      const s = useYouTube.getState();
-      const entry = s.links[id];
-      if (!entry) return;
-      const matches = [...entry.matches];
-      matches[i] = found;
-      useYouTube.setState({ links: { ...s.links, [id]: { ...entry, matches } } });
+    for (let i = todo.shift(); i !== undefined && silent().length < 4; i = todo.shift()) {
+      const n = i;
+      let at = 0;
+      try {
+        got(n, await ask(n).catch(async () => {
+          at = performance.now();
+          await new Promise((r) => setTimeout(r, 1500));
+          return ask(n);
+        }));
+      } catch (why) {
+        failed.push({ i: n, at, why });
+      }
     }
   };
   await Promise.all([worker(), worker(), worker(), worker()]);
+  const left = silent();
+  for (const f of failed) if (!left.includes(f)) got(f.i, null);
+  if (left.length) throw left[0]!.why;
 }
 
-/** YouTube Music's native "Start radio" for this track, in its own tab, played from the seed. */
+/** Fills the page of a pasted link, from where it stopped if it did. */
+async function matchAll(id: string, wanted: WantedTrack[]): Promise<void> {
+  const patch = (p: (entry: LinkImport) => Partial<LinkImport>) => {
+    const { links } = useYouTube.getState();
+    if (links[id]) useYouTube.setState({ links: { ...links, [id]: { ...links[id], ...p(links[id]) } } });
+  };
+  patch(() => ({ stopped: null }));
+  const todo = (useYouTube.getState().links[id]?.matches ?? []).flatMap((m, i) => (m === undefined ? [i] : []));
+  await matchEach(wanted, todo, (i, found) => patch((entry) => ({ matches: entry.matches.map((m, k) => (k === i ? found : m)) }))).catch((e) => patch(() => ({ stopped: errorText(e) })));
+}
+
+export function resumeLink(id: string): void {
+  const entry = useYouTube.getState().links[id];
+  if (entry?.stopped && entry.data?.wanted) void matchAll(id, entry.data.wanted);
+}
+
 /**
  * "Start mix (Online)" on a local file: the same song is looked up on YouTube Music (title,
  * artist, duration: the matcher used for pasted links) and its mix starts, as for a YouTube track.
@@ -230,7 +278,11 @@ async function matchAll(id: string, wanted: WantedTrack[]): Promise<void> {
 export async function startMixOnline(track: Track): Promise<void> {
   const artists = (track.artist ?? '').split(/\s*(?:,|;|&|\bfeat\.?|\bft\.?)\s*/i).filter(Boolean);
   toast({ title: tr('mix.searching'), body: [track.title, track.artist].filter(Boolean).join(' — ') });
-  const found = await window.chud.youtube.match({ title: track.title, artists, durationSec: track.durationSec ?? null }).catch(() => null);
+  const found = await window.chud.youtube.match({ title: track.title, artists, durationSec: track.durationSec ?? null }).catch((e) => errorText(e));
+  if (typeof found === 'string') {
+    toast({ kind: 'error', title: tr('yt.mixUnavailable'), body: found });
+    return;
+  }
   if (!found?.videoId) {
     toast({ kind: 'error', title: tr('mix.notFound'), body: track.title });
     return;
@@ -238,7 +290,10 @@ export async function startMixOnline(track: Track): Promise<void> {
   await startMix(found);
 }
 
-/** avoid: the tracks of the mix being replaced ("New mix"), so the new one differs. */
+/**
+ * YouTube Music's native "Start radio" for this track, in its own tab, played from the seed.
+ * avoid: the tracks of the mix being replaced ("New mix"), so the new one differs.
+ */
 export async function startMix(seed: Track, avoid?: Track[]): Promise<void> {
   if (!seed.videoId) return;
   try {
@@ -247,20 +302,22 @@ export async function startMix(seed: Track, avoid?: Track[]): Promise<void> {
     const tabId = useTabs.getState().openMix(seed, mix.tracks);
     usePlayer.getState().playFrom(tabId, tr('mix.title', { title: seed.title }), mix.tracks, 0);
   } catch (e) {
-    toast({ kind: 'error', title: tr('yt.mixUnavailable'), body: message(e) });
+    toast({ kind: 'error', title: tr('yt.mixUnavailable'), body: errorText(e) });
   }
 }
 
 /**
  * A YouTube / YouTube Music / Spotify link pasted into an empty playlist: its tracks, found on
  * YouTube Music (Spotify ones through the same matcher as pasted links), are added in order.
- * `progress` follows the matching; resolves with how many were added and how many were not found.
+ * `progress` follows the matching; resolves with how many were added, how many were not found, and
+ * why it stopped before the end, if it did (what was found by then is added).
  */
-export async function importLinkIntoPlaylist(playlistId: number, text: string, progress: (done: number, total: number) => void): Promise<{ added: number; missed: number; title: string }> {
+export async function importLinkIntoPlaylist(playlistId: number, text: string, progress: (done: number, total: number) => void): Promise<{ added: number; missed: number; title: string; stopped?: string }> {
   const link = parseMusicLink(text);
   if (!link || link.kind === 'artist') throw new Error(tr('pl.linkUnsupported'));
   let title: string;
-  let found: (Track | null)[];
+  let stopped: string | undefined;
+  let found: (Track | null | undefined)[];
   if (link.provider === 'youtube' && link.kind === 'album') {
     const page = await window.chud.youtube.album(link.id);
     title = page.title;
@@ -271,21 +328,17 @@ export async function importLinkIntoPlaylist(playlistId: number, text: string, p
     if (data.tracks) found = data.tracks;
     else {
       const wanted = data.wanted ?? [];
-      found = new Array<Track | null>(wanted.length).fill(null);
-      let next = 0;
+      const matches = new Array<Track | null | undefined>(wanted.length).fill(undefined);
+      found = matches;
       let done = 0;
       progress(0, wanted.length);
-      const worker = async () => {
-        while (next < wanted.length) {
-          const i = next++;
-          found[i] = await window.chud.youtube.match(wanted[i]!).catch(() => null);
-          progress(++done, wanted.length);
-        }
-      };
-      await Promise.all([worker(), worker(), worker(), worker()]);
+      await matchEach(wanted, [...wanted.keys()], (i, t) => {
+        matches[i] = t;
+        progress(++done, wanted.length);
+      }).catch((e) => (stopped = errorText(e)));
     }
   }
   const tracks = found.filter((t): t is Track => !!t?.videoId);
   if (tracks.length) await window.chud.playlists.addTracks(playlistId, tracks);
-  return { added: tracks.length, missed: found.length - tracks.length, title };
+  return { added: tracks.length, missed: found.filter((t) => t === null).length, title, stopped };
 }

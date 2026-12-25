@@ -1,7 +1,7 @@
 // Visualiser: butterchurn presets rendering for real (window captures), fed while a local file
 // plays, preset navigation, list, automatic cycling setting, fullscreen, persistence.
 import { join } from 'node:path';
-import { cleanup, createSuite, gotoNav, launch, music, shots, sleep, tempDir } from './harness.mjs';
+import { cleanup, createSuite, gotoNav, launch, music, shots, sleep, tempDir, until } from './harness.mjs';
 
 const t = createSuite('visualizer');
 const profile = tempDir('chud-viz-');
@@ -34,6 +34,17 @@ async function capture() {
 let wiggle = 0;
 /** The controls fade out when the mouse rests: move it first, like a user would. */
 const wake = async () => { wiggle = 1 - wiggle; await win.mouse.move(500 + wiggle * 40, 380); await sleep(250); };
+/** Clicks one of these controls (hidden again while the mouse rests: a late click tries once more). */
+const press = async (what, opts) => {
+  for (let i = 0; ; i++) {
+    await wake();
+    try {
+      return await win.locator(what.startsWith('.') ? what : `button[aria-label="${what}"]`).click({ timeout: 2000, ...opts });
+    } catch (e) {
+      if (i === 5) throw e;
+    }
+  }
+};
 const diff = (a, b) => a.cells.reduce((s, v, i) => s + Math.abs(v - b.cells[i]), 0) / a.cells.length;
 
 try {
@@ -80,12 +91,12 @@ try {
 
   // next / previous
   await wake();
-  await win.locator('button[aria-label="Preset suivant"]').click();
+  await press('Preset suivant');
   await sleep(600);
   const second = await preset();
   t.check('"Preset suivant" changes the preset', second && second !== first, second);
   await wake();
-  await win.locator('button[aria-label="Preset précédent"]').click();
+  await press('Preset précédent');
   await sleep(600);
   t.check('"Preset précédent" goes back to the one shown before', (await preset()) === first);
   await sleep(3000);
@@ -98,7 +109,7 @@ try {
 
   // preset list with search
   await wake();
-  await win.locator('button[aria-label="Liste des presets"]').click();
+  await press('Liste des presets');
   await sleep(300);
   const count = Number(await win.locator('.viz-drawer header span').innerText());
   t.check('preset list (base + extra packs)', count >= 250, `${count} presets`);
@@ -115,22 +126,29 @@ try {
   await sleep(300);
 
   // automatic cycling setting
-  await wake();
-  await win.locator('.viz-cycle button:has-text("60 s")').click();
+  await press('.viz-cycle button:has-text("60 s")');
   await sleep(300);
   const s1 = await win.evaluate(() => window.chud.settings.get());
   t.check('cycling interval saved', s1.viz.autoCycle && s1.viz.cycleSec === 60);
 
   // fullscreen
-  await wake();
-  await win.locator('button[aria-label="Plein écran"]').click();
+  await press('Plein écran');
   await sleep(1200);
   t.check('fullscreen on the visualiser only', await win.evaluate(() => document.fullscreenElement?.classList.contains('viz-stage') ?? false));
   await win.screenshot({ path: join(shots, 'viz-04-fullscreen.png') });
-  await wake();
-  await win.locator('button[aria-label="Quitter le plein écran"]').click({ force: true });
+  await press('Quitter le plein écran', { force: true });
   await sleep(1000);
   t.check('leave fullscreen', await win.evaluate(() => !document.fullscreenElement));
+
+  // the graphics driver restarts (sleep, driver update): drawn again by itself, same preset
+  const beforeLoss = await preset();
+  const lose = () => win.evaluate(() => window.chudViz()?.gl.getExtension('WEBGL_lose_context')?.loseContext());
+  await lose();
+  const dead = await win.evaluate(() => window.chudViz()?.gl.isContextLost());
+  await until(() => win.evaluate(() => window.chudViz()?.gl.isContextLost() === false));
+  await sleep(2500);
+  const [p1, p2] = [await capture(), (await sleep(700), await capture())];
+  t.check('graphics lost: the picture comes back by itself, with the same preset', dead === true && (await preset()) === beforeLoss && diff(p1, p2) > 0.05, `${await preset()}, difference ${diff(p1, p2).toFixed(2)}`);
 
   // paused: the visualiser keeps drawing, the notice only appears with nothing loaded
   const m = await app.evaluate(({ app }) => app.getAppMetrics().map((x) => ({ type: x.type, mb: Math.round(x.memory.workingSetSize / 1024) })));

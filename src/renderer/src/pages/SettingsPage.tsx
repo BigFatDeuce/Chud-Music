@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, CircleAlert, Download, ExternalLink, Eye, EyeOff, FolderOpen, FolderPlus, Languages, LoaderCircle, RefreshCw, Smartphone, Trash2, Upload } from 'lucide-react';
 import { useUpdates } from '@/store/updates';
 import { chooseOutput, listOutputs, type OutputDevice } from '@/lib/audio-output';
+import { exportPlaylists, importPlaylists } from '@/lib/playlist-files';
 import logo from '@/assets/logo.svg';
 import { useLibrary } from '@/store/library';
 import { toast } from '@/store/toasts';
@@ -232,21 +233,13 @@ function PlaylistSettings() {
     await usePlaylists.getState().loadList();
     toast({ title: tr('set.removedAll', { n: done }) });
   };
-  const imp = async () => {
-    try {
-      const n = await window.chud.playlists.importFiles();
-      if (n) toast({ title: tr('pl.imported', { n }) });
-    } catch (e) {
-      toast({ kind: 'error', title: tr('set.importFailed'), body: e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : String(e) });
-    }
-  };
   return (
     <section className="settings-group panel">
       <h3>{tr('section.playlists')}</h3>
       <p>{tr('set.playlistsText')}</p>
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-        <button className="btn" onClick={() => void window.chud.playlists.exportAll().then((f) => f && toast({ title: tr('pls.exported'), body: f }))}><Download size={15} /> {tr('set.exportAll')}</button>
-        <button className="btn" onClick={imp}><Upload size={15} /> {tr('set.import')}</button>
+        <button className="btn" onClick={() => void exportPlaylists()}><Download size={15} /> {tr('set.exportAll')}</button>
+        <button className="btn" onClick={() => void importPlaylists()}><Upload size={15} /> {tr('set.import')}</button>
         <button className="btn ghost danger" disabled={!count} data-remove-all-playlists onClick={() => void removeAll()}><Trash2 size={15} /> {tr('set.removeAll')}</button>
       </div>
     </section>
@@ -582,7 +575,7 @@ function YouTubeSettings() {
           <dt>{tr('ab.lists')}</dt>
           <dd>
             {tr('ab.listsValue', { lists: tr('ab.nLists', { n: st.lists.length }), rules: tr('ab.nRules', { n: st.filters }) })}
-            <span className="kv-sub">{st.lists.map((l) => l.title.replace(/^uBlock filters – /, 'uBlock : ')).join(' · ')}</span>
+            <span className="kv-sub">{st.lists.map((l) => l.title.replace(/^uBlock filters – /, 'uBlock ')).join(' · ')}</span>
           </dd>
           <dt>{tr('upd.title')}</dt>
           <dd>

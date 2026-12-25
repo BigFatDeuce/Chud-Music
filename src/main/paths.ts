@@ -10,13 +10,19 @@ export function userDataDir(): string {
   return app.getPath('userData'); // %APPDATA%\Chud Music  |  ~/.config/Chud Music
 }
 
-export function cacheDir(...sub: string[]): string {
+/** Where it is in the cache, there or not. */
+export function cachePath(...sub: string[]): string {
   const base = process.env.CHUD_USER_DATA
     ? join(process.env.CHUD_USER_DATA, 'Cache') // isolated test profile
     : process.platform === 'win32'
       ? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'Chud Music', 'Cache')
       : join(process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'chud-music');
-  const dir = join(base, ...sub);
+  return join(base, ...sub);
+}
+
+/** A folder of the cache, made when it is not there. */
+export function cacheDir(...sub: string[]): string {
+  const dir = cachePath(...sub);
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -27,6 +33,9 @@ export function playlistCoversDir(): string {
   mkdirSync(dir, { recursive: true });
   return dir;
 }
+
+/** The country set in the system ("FR"). */
+export const systemCountry = (): string => (process.env.CHUD_COUNTRY || app.getLocaleCountryCode() || 'US').toUpperCase();
 
 export function backupsDir(): string {
   const dir = join(userDataDir(), 'backups');

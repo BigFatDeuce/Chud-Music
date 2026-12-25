@@ -511,6 +511,8 @@ export interface AppInfo {
 
 export interface ChudApi {
   platform: string;
+  /** The country set in the system ("FR"). */
+  country: string;
   /** Interface language, resolved by the main process (sent synchronously at startup). */
   lang: string;
   /** Automated tests only: the playback engine is reachable from the page. */
@@ -571,7 +573,7 @@ export interface ChudApi {
     /** Playable URL for a local file; `forceTranscode` after Chromium refused the original. */
     resolve(path: string, codec: string | null | undefined, forceTranscode?: boolean): Promise<PlayableSource>;
     /** Is this file there, and is it on a network share (`root`: its name) that answers? */
-    reach(path: string): Promise<{ file: boolean; network: boolean; share: boolean; root: string }>;
+    reach(path: string): Promise<{ file: boolean; share: boolean; root: string }>;
     /** Volume normalisation: from the file's tags, else measured (takes a moment, once per file). */
     loudness(path: string): Promise<Loudness | null>;
     /** Sample rate the file is decoded at (Hz); 0 = not known. */
@@ -720,6 +722,8 @@ export interface ChudApi {
     record(name: string, dir: string, from: number | null): Promise<RecordResult | null>;
     /** Stops at `to` (what is heard; null = all received): the rest is cut off the file. */
     recordStop(to?: number | null): Promise<RecordResult | null>;
+    /** A recording that stopped by itself: it could not be written any more. */
+    onRecordFailed(cb: (e: { path: string; error: string }) => void): () => void;
     /** The system's Music folder (default place of recordings). */
     musicDir(): Promise<string>;
   };

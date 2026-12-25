@@ -50,9 +50,19 @@ export function onPlaylistChanged(cb: (id: number | null) => void): () => void {
   return () => listeners.delete(cb);
 }
 
-window.chud.playlists.onChanged(async (id) => {
-  const s = usePlaylists.getState();
-  await s.loadList();
-  if (id != null && s.details[id]) await s.loadDetail(id); // refreshed, or dropped if deleted
-  for (const l of listeners) l(id);
+// Changes that come together ("Delete all playlists" says so for each) are read once.
+let changed = new Set<number | null>();
+window.chud.playlists.onChanged((id) => {
+  if (!changed.size) setTimeout(() => void refresh(), 15);
+  changed.add(id);
 });
+async function refresh(): Promise<void> {
+  const ids = changed;
+  changed = new Set();
+  await usePlaylists.getState().loadList();
+  for (const id of ids) {
+    const { details, loadDetail } = usePlaylists.getState();
+    if (id != null && details[id]) await loadDetail(id); // refreshed, or dropped if deleted
+    for (const l of listeners) l(id);
+  }
+}

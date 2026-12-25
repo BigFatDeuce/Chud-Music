@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { Innertube } from 'youtubei.js';
+import type { Innertube } from 'youtubei.js';
 import type { Track, YtAlbumItem, YtAlbumPage, YtArtistItem, YtArtistPage, YtMix, YtSearchResult, YtSearchType, YtLinkImport, WantedTrack } from '@shared/types';
 import type { MusicLink } from '@shared/links';
-import { tr } from '@shared/i18n';
+import { getLang, tr, type Lang } from '@shared/i18n';
+import { systemCountry } from './paths';
 import { isHidden } from './yt-hidden';
 import { drawMix } from '@shared/mix';
 
@@ -15,14 +16,40 @@ import { drawMix } from '@shared/mix';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Node = any;
 
-let client: Promise<Innertube> | null = null;
-function yt(): Promise<Innertube> {
-  client ??= Innertube.create({ retrieve_player: false, lang: 'fr', location: 'FR' }).catch((e) => {
-    client = null; // retry on next call (offline at first try…)
-    throw e;
-  });
-  return client;
+// It answers in the language of the interface ("14 songs • 1 hour"…), with the catalogue of the
+// country set in the system: a song that cannot be played there is not offered.
+const clients = new Map<string, Promise<Innertube>>();
+let country = '';
+function yt(lang: Lang = getLang()): Promise<Innertube> {
+  country ||= systemCountry();
+  let c = clients.get(lang);
+  if (!c) {
+    // (loaded the first time only: a big library, that a start does not need)
+    c = import('youtubei.js')
+      .then((yti) =>
+        yti.Innertube.create({
+          retrieve_player: false,
+          lang: lang === 'zh' ? 'zh-CN' : lang,
+          location: country,
+          // no answer: said after a while, never waited for without end
+          fetch: (input, init) => fetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(15_000) }),
+        }),
+      )
+      .catch((e) => {
+        clients.delete(lang); // retry on next call (offline at first try…)
+        throw e;
+      });
+    clients.set(lang, c);
+  }
+  return c;
 }
+
+/**
+ * The languages a name is looked for in: YouTube Music translates artists for some of them
+ * ("ダフト・パンク" for a Japanese, "Hikaru Utada" for everybody else), the names searched for are
+ * not always written that way. The interface's first, then English.
+ */
+const searchLangs = (): Lang[] => (['ru', 'ja', 'zh', 'ko'].includes(getLang()) ? [getLang(), 'en'] : [getLang()]);
 
 /** A user-facing message instead of InnerTube internals. */
 async function guard<T>(fn: () => Promise<T>): Promise<T> {
@@ -31,7 +58,15 @@ async function guard<T>(fn: () => Promise<T>): Promise<T> {
   } catch (e) {
     if (e instanceof LinkError) throw e;
     const msg = e instanceof Error ? e.message : String(e);
-    if (/fetch failed|ENOTFOUND|ECONNRE|ETIMEDOUT|network/i.test(msg)) throw new Error(tr('net.ytm'));
+    // a country YouTube Music does not know (China…) refuses everything: asked as from another one
+    if (/status code 400/.test(msg) && country !== 'US') {
+      country = 'US';
+      clients.clear();
+      return guard(fn);
+    }
+    if (/fetch failed|ENOTFOUND|ECONNRE|ETIMEDOUT|timeout|network/i.test(msg)) throw new Error(tr('net.ytm'));
+    // "unusual traffic": too many searches from this connection, refused for a while
+    if (/status code (403|429)/.test(msg)) throw new Error(tr('yt.refused'));
     throw new Error(tr('yt.unexpected', { detail: msg.slice(0, 120) }));
   }
 }
@@ -75,7 +110,8 @@ function albumItem(a: Node): YtAlbumItem | null {
     title: text(a.title) ?? tr('main.untitled'),
     artist: a.author?.name ?? a.artists?.[0]?.name ?? null,
     artistId: a.author?.channel_id ?? a.artists?.[0]?.channel_id ?? null,
-    year: a.year ?? sub?.match(/\b(19|20)\d{2}\b/)?.[0] ?? null,
+    // ("2001年", "2001년": in a column of the row, not read by the library)
+    year: a.year ?? sub?.match(/\b(19|20)\d{2}\b/)?.[0] ?? text(a.flex_columns?.[1]?.title)?.match(/((?:19|20)\d{2})[年년]/)?.[1] ?? null,
     kind: sub && !/^\d{4}$/.test(sub) ? (sub.split('•')[0]!.trim() || null) : null,
     coverUrl: cover(a.thumbnail ?? a.thumbnails),
   };
@@ -354,13 +390,15 @@ function score(c: Track, want: WantedTrack): number {
 export function match(want: WantedTrack): Promise<Track | null> {
   return guard(async () => {
     const q = [want.title, ...want.artists.slice(0, 2)].join(' ');
-    // songs first (studio versions, with their album and artist pages), then videos
-    for (const type of ['song', 'video'] as const) {
-      const res = await (await yt()).music.search(q, { type });
-      const shelf = res.contents?.find((c: Node) => c.type === 'MusicShelf') as Node;
-      const found = compact<Track>((shelf?.contents ?? []).slice(0, 8).map((i: Node) => songToTrack(i)));
-      const best = found.map((c) => ({ c, s: score(c, want) })).sort((a, b) => b.s - a.s)[0];
-      if (best && best.s >= 0.6) return best.c;
+    for (const lang of searchLangs()) {
+      // songs first (studio versions, with their album and artist pages), then videos
+      for (const type of ['song', 'video'] as const) {
+        const res = await (await yt(lang)).music.search(q, { type });
+        const shelf = res.contents?.find((c: Node) => c.type === 'MusicShelf') as Node;
+        const found = compact<Track>((shelf?.contents ?? []).slice(0, 8).map((i: Node) => songToTrack(i)));
+        const best = found.map((c) => ({ c, s: score(c, want) })).sort((a, b) => b.s - a.s)[0];
+        if (best && best.s >= 0.6) return best.c;
+      }
     }
     return null;
   });
@@ -371,13 +409,14 @@ export function findArtist(name: string): Promise<string | null> {
   return guard(() => findArtistId(name));
 }
 async function findArtistId(name: string): Promise<string | null> {
-  {
-    const res = await (await yt()).music.search(name, { type: 'artist' });
+  for (const lang of searchLangs()) {
+    const res = await (await yt(lang)).music.search(name, { type: 'artist' });
     const shelf = res.contents?.find((c: Node) => c.type === 'MusicShelf') as Node;
     const found = compact<YtArtistItem>((shelf?.contents ?? []).map(artistItem));
-    const same = found.find((a) => norm(a.name) === norm(name));
-    return (same ?? found.find((a) => similarity(a.name, name) >= 0.5))?.id ?? null;
+    const same = found.find((a) => norm(a.name) === norm(name)) ?? found.find((a) => similarity(a.name, name) >= 0.5);
+    if (same) return same.id;
   }
+  return null;
 }
 
 /**
@@ -386,23 +425,31 @@ async function findArtistId(name: string): Promise<string | null> {
  */
 export function musicVideo(want: WantedTrack): Promise<Track | null> {
   return guard(async () => {
-    const q = [want.title, ...want.artists.slice(0, 1)].join(' ');
-    const res = await (await yt()).music.search(`${q} official video`, { type: 'video' });
-    const shelf = res.contents?.find((c: Node) => c.type === 'MusicShelf') as Node;
-    const found = compact<Track>((shelf?.contents ?? []).slice(0, 8).map((i: Node) => songToTrack(i)));
-    const names = want.artists.map(norm).filter(Boolean);
-    const scored = found.map((c) => {
-      let s = score({ ...c, durationSec: null }, { ...want, durationSec: null });
-      if (!s) return { c, s };
-      const official = /\b(official|officiel|oficial|offiziell|ufficiale)\b|\bm\/?v\b|\bclip\b/i.test(c.title);
-      const byArtist = names.some((a) => norm(c.artist ?? '').includes(a)) || /vevo/i.test(c.artist ?? '');
-      if (!official && !byArtist) return { c, s: 0 };
-      s += (official ? 0.1 : 0) + (byArtist ? 0.1 : 0);
-      // a clip can be longer than the song (intro, outro), not shorter
-      if (want.durationSec && c.durationSec && c.durationSec < want.durationSec - 20) s -= 0.3;
-      return { c, s };
-    });
-    const best = scored.sort((a, b) => b.s - a.s)[0];
-    return best && best.s >= 0.75 ? best.c : null;
+    for (const lang of searchLangs()) {
+      const found = await musicVideoIn(lang, want);
+      if (found) return found;
+    }
+    return null;
   });
+}
+
+async function musicVideoIn(lang: Lang, want: WantedTrack): Promise<Track | null> {
+  const q = [want.title, ...want.artists.slice(0, 1)].join(' ');
+  const res = await (await yt(lang)).music.search(`${q} official video`, { type: 'video' });
+  const shelf = res.contents?.find((c: Node) => c.type === 'MusicShelf') as Node;
+  const found = compact<Track>((shelf?.contents ?? []).slice(0, 8).map((i: Node) => songToTrack(i)));
+  const names = want.artists.map(norm).filter(Boolean);
+  const scored = found.map((c) => {
+    let s = score({ ...c, durationSec: null }, { ...want, durationSec: null });
+    if (!s) return { c, s };
+    const official = /\b(official|officiel|oficial|offiziell|ufficiale)\b|\bm\/?v\b|\bclip\b/i.test(c.title);
+    const byArtist = names.some((a) => norm(c.artist ?? '').includes(a)) || /vevo/i.test(c.artist ?? '');
+    if (!official && !byArtist) return { c, s: 0 };
+    s += (official ? 0.1 : 0) + (byArtist ? 0.1 : 0);
+    // a clip can be longer than the song (intro, outro), not shorter
+    if (want.durationSec && c.durationSec && c.durationSec < want.durationSec - 20) s -= 0.3;
+    return { c, s };
+  });
+  const best = scored.sort((a, b) => b.s - a.s)[0];
+  return best && best.s >= 0.75 ? best.c : null;
 }

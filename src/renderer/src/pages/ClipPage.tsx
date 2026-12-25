@@ -90,7 +90,7 @@ function useMusicVideo(current: Track | null) {
         const p = usePlayer.getState();
         if (p.current?.id === seed.id) p.swapCurrent(swapped);
       })
-      .catch(() => {});
+      .catch(() => videoOf.delete(seed.id)); // (no network…) looked for again the next time
   }, [current]);
 }
 
@@ -135,7 +135,10 @@ function artistPicture(name: string): Promise<string | null> {
     p = window.chud.youtube
       .findArtist(name)
       .then((id) => (id ? window.chud.youtube.artist(id).then((a) => a.coverUrl) : null))
-      .catch(() => null);
+      .catch(() => {
+        artistPictures.delete(name); // (no network…) asked again the next time
+        return null;
+      });
     artistPictures.set(name, p);
   }
   return p;
@@ -182,7 +185,7 @@ function VideoPicture({ path, playing, onNone }: { path: string; playing: boolea
     <video
       ref={ref}
       className="clip-video"
-      // = fileUrl() in main/protocol.ts; the file is allowed there once it plays
+      // = fileUrl() in main/protocol.ts
       src={`chud-media://file/${encodeURIComponent(path)}`}
       muted
       playsInline

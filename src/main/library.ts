@@ -1,14 +1,16 @@
 import { Worker } from 'node:worker_threads';
-import { watch, type FSWatcher } from 'node:fs';
+import { watch } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import type { LibraryFolder, ScanStatus, Track } from '@shared/types';
 import { isAudioPath } from '@shared/audio-formats';
-import { kvGet, kvSet, tx, sql } from './db';
+import { coversMoved } from './covers';
+import { getDb, kvGet, kvSet, tx, sql } from './db';
 import { log } from './log';
 import { cacheDir } from './paths';
 import { localId } from './metadata';
 import { isNetworkFolder, reachable } from './netpath';
 import { rowToTrack, TRACK_COLUMNS, upsertFromMeta, type TrackRow } from './tracks';
+import { watchTree } from './watch-tree';
 import type { ScanMessage, ScanRequest } from './scan-worker';
 import workerPath from './scan-worker?modulePath';
 
@@ -19,7 +21,7 @@ type Emit = (channel: 'library:changed' | 'library:status', payload?: unknown) =
 
 const status: ScanStatus = { running: false, found: 0, parsed: 0, lastScanAt: null, watching: false, unread: 0 };
 let emit: Emit = () => {};
-const watchers = new Map<string, FSWatcher>();
+const watchers = new Map<string, { close(): void }>();
 let queue: Promise<void> = Promise.resolve();
 
 const norm = (p: string) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
@@ -312,7 +314,10 @@ async function scan(targets: string[]): Promise<void> {
     await inChunks(rows, (part) => tx(() => {
       for (const r of part) sql('UPDATE tracks SET available = 0 WHERE id = ?').run(r.id);
     }));
-    for (const r of offline) awaitReturn(r);
+    for (const r of offline) {
+      stopWatching(r); // what was watched is not there any more: watched again once it is back
+      awaitReturn(r);
+    }
     emit('library:changed');
   }
   targets = targets.filter((t) => roots.some((r) => isUnder(t, r) && !offline.includes(r)));
@@ -498,6 +503,7 @@ function relinkMoved(newPaths: string[]): void {
     if (list) list.push(f);
     else bySize.set(f.file_size, [f]);
   }
+  getDb().exec('CREATE TEMP TABLE IF NOT EXISTS moved_tracks (old TEXT PRIMARY KEY, new TEXT NOT NULL)');
   for (const old of missing) {
     const list = bySize.get(old.file_size);
     if (!list) continue;
@@ -506,16 +512,37 @@ function relinkMoved(newPaths: string[]): void {
     const fresh = list.splice(i, 1)[0]!;
     sql('UPDATE playlist_items SET track_id = ? WHERE track_id = ?').run(fresh.id, old.id);
     sql('UPDATE play_history SET track_id = ? WHERE track_id = ?').run(fresh.id, old.id);
+    // and what is known of it: cover found, measured loudness, listening time (below)
+    sql('UPDATE OR IGNORE found_covers SET track_id = ? WHERE track_id = ?').run(fresh.id, old.id);
+    sql('UPDATE OR IGNORE loudness SET track_id = ? WHERE track_id = ?').run(fresh.id, old.id);
+    sql('INSERT OR REPLACE INTO moved_tracks (old, new) VALUES (?, ?)').run(old.id, fresh.id);
     sql('UPDATE tracks SET play_count = play_count + ?, last_played_at = COALESCE(?, last_played_at), added_at = MIN(added_at, ?) WHERE id = ?')
       .run(old.play_count, old.last_played_at, old.added_at, fresh.id);
     sql('DELETE FROM tracks WHERE id = ?').run(old.id);
   }
+  // in one go: the log has no index by track
+  sql('UPDATE OR IGNORE listen_log SET key = (SELECT new FROM moved_tracks WHERE old = key) WHERE key IN (SELECT old FROM moved_tracks)').run();
+  sql('DELETE FROM moved_tracks').run();
+  coversMoved();
 }
 
 // ── Watching ──────────────────────────────────────────────────────────────────────────────
 
 const pending = new Set<string>();
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingSince = 0;
+/** Changes are looked at once things are quiet, or after this long (a file being recorded never is). */
+const QUIET = 1500;
+const PATIENCE = 60_000;
+
+function fileChanged(path: string, folder: string): void {
+  // a file that is not music is irrelevant; directories matter (moves)
+  if (path !== folder && !isAudioPath(path) && /\.[a-z0-9]{1,5}$/i.test(path)) return;
+  if (!pending.size) pendingSince = Date.now();
+  pending.add(path);
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(flushPending, Math.max(0, Math.min(QUIET, pendingSince + PATIENCE - Date.now())));
+}
 
 /** Network folders: no watcher, a scan of them now and then (netpath.ts says why). */
 const polled = new Set<string>();
@@ -545,28 +572,36 @@ async function startWatching(folder: string): Promise<void> {
   }
   if (!(await reachable(folder))) return awaitReturn(folder);
   if (watchers.has(folder) || closing) return;
+  // the system does not (or no longer) tell what changes in there: looked at now and then instead
+  const unwatched = (e: unknown) => {
+    log('warn', 'library', `cannot be watched, checked every ${Math.round(POLL_EVERY / 60_000)} min instead (${e instanceof Error ? e.message : String(e)}): ${folder}`);
+    stopWatching(folder);
+    setPolled(folder, true);
+  };
   try {
-    const w = watch(folder, { recursive: true }, (_event, name) => {
-      if (!name) {
-        pending.add(folder);
-      } else {
-        const full = resolve(folder, name.toString());
-        // a plain file event for a non-audio file is irrelevant; directories matter (moves)
-        if (isAudioPath(full) || !/\.[a-z0-9]{1,5}$/i.test(full)) pending.add(full);
-      }
-      clearTimeout(flushTimer);
-      flushTimer = setTimeout(flushPending, 1500);
-    });
-    // e.g. drive unplugged: its tracks are flagged, and it is watched again once it is back
-    w.on('error', () => {
-      stopWatching(folder);
-      void enqueueScan([folder]);
-    });
-    watchers.set(folder, w);
-  } catch {
-    /* folder unreachable: it is shown as missing in Settings */
+    if (process.platform === 'linux') {
+      watchers.set(folder, watchTree(folder, (path) => fileChanged(path, folder), unwatched));
+    } else {
+      const w = watch(folder, { recursive: true }, (_event, name) => fileChanged(name ? resolve(folder, name.toString()) : folder, folder));
+      // e.g. drive unplugged: its tracks are flagged, and it is watched again once it is back
+      w.on('error', () => {
+        stopWatching(folder);
+        void enqueueScan([folder]);
+        rewatch(folder);
+      });
+      watchers.set(folder, w);
+    }
+  } catch (e) {
+    unwatched(e);
   }
   setStatus({ watching: watchers.size > 0 });
+}
+
+/** The watch broke while the folder is still there: set up again, not at once. */
+function rewatch(folder: string): void {
+  setTimeout(() => {
+    if (!closing && scannedFolderPaths().includes(folder)) void startWatching(folder);
+  }, 60_000).unref?.();
 }
 
 function stopWatching(folder: string): void {

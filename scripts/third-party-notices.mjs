@@ -1,6 +1,6 @@
 // Writes build/THIRD-PARTY-NOTICES.txt: every third-party package shipped with Chud Music, with
-// its version, licence and licence text. Shipped = the runtime dependencies (node_modules inside
-// the package) and what Vite bundles into the interface, each with their own dependencies.
+// its version, licence and licence text. Shipped = the "dependencies" of package.json and the list
+// below, each with their own dependencies: all of them bundled by Vite, no node_modules is shipped.
 // Run before packaging (npm run dist:* does it).
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -10,7 +10,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8')).packages;
 
-// bundled into the interface by Vite (devDependencies only because nothing loads them at runtime)
+// the interface's (in devDependencies)
 const BUNDLED = ['react', 'react-dom', 'motion', 'lucide-react', 'zustand', '@tanstack/react-virtual', '@fontsource-variable/inter', '@fontsource-variable/space-grotesk', '@fontsource/vt323'];
 const TYPES_ONLY = (n) => n.startsWith('@types/');
 
@@ -95,7 +95,7 @@ const entries = [...seen.entries()]
     const dir = join(root, key);
     const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
     const files = readdirSync(dir).filter((f) => LICENSE_FILE.test(f)).sort();
-    const author = typeof manifest.author === 'string' ? manifest.author.replace(/s*<.*>/, '') : manifest.author?.name;
+    const author = typeof manifest.author === 'string' ? manifest.author.replace(/\s*<.*>/, '') : manifest.author?.name;
     const license = typeof manifest.license === 'string' ? manifest.license : manifest.license?.type ?? meta.license ?? 'voir le texte';
     return { name: manifest.name, version: manifest.version, license, repo: manifest.homepage ?? (typeof manifest.repository === 'string' ? manifest.repository : manifest.repository?.url) ?? '', texts: files.length ? files.map((f) => readFileSync(join(dir, f), 'utf8').trim()) : standardText(license, author) };
   })

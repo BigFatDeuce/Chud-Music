@@ -2,7 +2,9 @@ import { app, net } from 'electron';
 import { createWriteStream, existsSync, mkdirSync, truncate, type WriteStream } from 'node:fs';
 import { join } from 'node:path';
 import type { RadioWindow, RecordResult } from '@shared/types';
+import { StreamHeads } from '@shared/stream-head';
 import { log } from './log';
+import { USER_AGENT } from './updater';
 
 // Live radio with time shift and recording.
 //
@@ -16,9 +18,10 @@ import { log } from './log';
 // Recording writes the same bytes, untouched (no re-encoding), from the moment the person is
 // hearing, into a file of the station's own format (MP3, AAC, Ogg…).
 
-const UA = 'ChudMusic/0.1 (+https://github.com/BigFatDeuce/Chud-Music)';
 const WINDOW_SEC = 30 * 60;
 const MAX_BYTES = 96 * 1024 * 1024;
+/** No answer, or no more audio, for this long: the connection is dead even if nobody says so. */
+const SILENT_MS = Number(process.env.CHUD_TEST_RADIO_SILENT_MS) || 20_000;
 
 interface Chunk {
   /** Byte offset of this chunk in the stream (since tuning in). */
@@ -31,6 +34,8 @@ interface Recording {
   path: string;
   /** Stream offset of the first byte recorded. */
   from: number;
+  /** Ogg, FLAC: length of the headers written before it. */
+  head: number;
   bytes: number;
   startedAt: number;
   /** MP3 / AAC: bytes before the first frame header are skipped, so the file starts cleanly. */
@@ -57,6 +62,8 @@ function recWrite(rec: Recording, data: Buffer): void {
 class Session {
   readonly url: string;
   chunks: Chunk[] = [];
+  /** Ogg, FLAC: the headers needed to read from the middle. */
+  readonly heads = new StreamHeads();
   /** Bytes received since tuning in. */
   total = 0;
   /** Bytes per second of audio. */
@@ -79,10 +86,23 @@ class Session {
     this.ready = this.run(onTitle);
   }
 
+  private silence: ReturnType<typeof setTimeout> | undefined;
+  /** The station is there: the wait for its next sign of life starts again. */
+  private alive(): void {
+    clearTimeout(this.silence);
+    if (this.ended) return;
+    this.silence = setTimeout(() => {
+      log('warn', 'radio', `${this.url}: nothing for ${SILENT_MS / 1000} s, connection closed`);
+      this.abort.abort();
+    }, SILENT_MS);
+  }
+
   private async run(onTitle: (title: string) => void): Promise<void> {
     let res: Response;
+    this.alive();
     try {
-      res = await net.fetch(this.url, { headers: { 'Icy-MetaData': '1', 'User-Agent': UA }, signal: this.abort.signal });
+      // not through the web cache: it would write the whole broadcast to the disk
+      res = await net.fetch(this.url, { headers: { 'Icy-MetaData': '1', 'User-Agent': USER_AGENT }, cache: 'no-store', signal: this.abort.signal });
     } catch (e) {
       this.fail(e);
       return;
@@ -100,6 +120,7 @@ class Session {
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
+          this.alive();
           const audio = icy ? icy.push(value) : Buffer.from(value);
           if (audio.length) this.add(audio);
         }
@@ -107,6 +128,7 @@ class Session {
         if (!this.abort.signal.aborted) log('warn', 'radio', `${this.url}: ${e instanceof Error ? e.message : e}`);
       }
       this.ended = true;
+      clearTimeout(this.silence);
       this.wake();
     })();
   }
@@ -115,11 +137,13 @@ class Session {
     if (!this.abort.signal.aborted) log('warn', 'radio', `${this.url}: ${e instanceof Error ? e.message : e}`);
     this.failed = true;
     this.ended = true;
+    clearTimeout(this.silence);
     this.wake();
   }
 
   private add(data: Buffer): void {
     this.chunks.push({ at: this.total, data });
+    this.heads.push(this.total, data);
     this.total += data.length;
     // no bit rate given by the directory: measured once, between 5 s and 20 s (after the burst)
     if (!this.rateKnown) {
@@ -135,7 +159,10 @@ class Session {
     const keepFrom = this.total - Math.min(MAX_BYTES, WINDOW_SEC * this.rate);
     let drop = 0;
     while (drop < this.chunks.length - 1 && this.chunks[drop + 1]!.at <= keepFrom) drop++;
-    if (drop) this.chunks.splice(0, drop);
+    if (drop) {
+      this.chunks.splice(0, drop);
+      this.heads.trim(this.oldest);
+    }
     if (this.rec) recWrite(this.rec, data);
     this.wake();
   }
@@ -175,6 +202,7 @@ class Session {
   close(): void {
     this.abort.abort();
     this.ended = true;
+    clearTimeout(this.silence);
     this.wake();
   }
 }
@@ -256,9 +284,17 @@ export async function serve(url: string, kbps: number, fromSec: number | null, o
   // from the chunk holding that moment (or the oldest one still in memory)
   const want = fromSec === null ? s.total - 3 * s.rate : Math.floor(fromSec * s.rate);
   let i = s.indexOf(want);
-  let pos = s.chunks[i]?.at ?? s.total;
+  // (Ogg, FLAC: the headers of the song first, then from the start of a page)
+  const start = s.heads.startAt(s.chunks[i]?.at ?? s.total, s.oldest);
+  let { head } = start;
+  let pos = start.from;
   const body = new ReadableStream<Uint8Array>({
     async pull(ctrl) {
+      if (head) {
+        ctrl.enqueue(head);
+        head = null;
+        return;
+      }
       for (;;) {
         if (current !== s) return ctrl.close();
         // the chunks may have been trimmed since: find our place again
@@ -277,6 +313,12 @@ export async function serve(url: string, kbps: number, fromSec: number | null, o
     },
   });
   return new Response(body, { headers: { 'Content-Type': s.type, 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
+}
+
+/** Told when a recording stops by itself: the disk is full, the folder went away… */
+let recordFailed: (path: string, error: string) => void = () => {};
+export function onRecordFailed(cb: typeof recordFailed): void {
+  recordFailed = cb;
 }
 
 export function radioWindow(): RadioWindow | null {
@@ -311,15 +353,20 @@ export function startRecording(name: string, dir: string, fromSec: number | null
   let path = join(folder, `${base}.${ext}`);
   for (let n = 2; existsSync(path); n++) path = join(folder, `${base} (${n}).${ext}`);
   const out = createWriteStream(path, { flags: 'wx' });
-  out.on('error', (e) => log('warn', 'radio', `recording ${path}: ${e.message}`));
-  const from = fromSec === null ? s.total : Math.max(s.oldest, Math.floor(fromSec * s.rate));
-  const rec: Recording = { out, path, from, bytes: 0, startedAt: Date.now(), synced: !/mpeg|mp3|aac/.test(s.type) };
+  const want = fromSec === null ? s.total : Math.max(s.oldest, Math.floor(fromSec * s.rate));
+  const { head, from } = s.heads.startAt(want, s.oldest);
+  const rec: Recording = { out, path, from, head: head?.length ?? 0, bytes: 0, startedAt: Date.now(), synced: !/mpeg|mp3|aac/.test(s.type) };
+  out.on('error', (e) => {
+    log('warn', 'radio', `recording ${path}: ${e.message}`);
+    if (s.rec !== rec) return;
+    s.rec = null; // what was written stays; nothing more can be
+    recordFailed(path, e.message);
+  });
+  if (head) out.write(head);
   // what is already in memory from that moment on
-  if (fromSec !== null) {
-    for (let i = s.indexOf(from); i < s.chunks.length; i++) {
-      const c = s.chunks[i]!;
-      recWrite(rec, c.data.subarray(Math.max(0, from - c.at)));
-    }
+  for (let i = s.indexOf(from); i < s.chunks.length; i++) {
+    const c = s.chunks[i]!;
+    recWrite(rec, c.data.subarray(Math.max(0, from - c.at)));
   }
   s.rec = rec;
   return { path, seconds: rec.bytes / s.rate };
@@ -334,10 +381,11 @@ export function stopRecording(toSec: number | null = null): RecordResult | null 
   const rec = s?.rec;
   if (!s || !rec) return null;
   s.rec = null;
-  const keep = toSec === null ? rec.bytes : Math.max(0, Math.min(rec.bytes, Math.floor(toSec * s.rate) - rec.from));
+  let keep = toSec === null ? rec.bytes : Math.max(0, Math.min(rec.bytes, Math.floor(toSec * s.rate) - rec.from));
+  if (keep < rec.bytes) keep = Math.max(0, s.heads.align(rec.from + keep) - rec.from); // whole Ogg pages
   const done = new Promise<void>((resolve) => {
     rec.out.end(() => {
-      if (keep < rec.bytes) truncate(rec.path, keep, (e) => {
+      if (keep < rec.bytes) truncate(rec.path, rec.head + keep, (e) => {
         if (e) log('warn', 'radio', `recording ${rec.path}: ${e.message}`);
         resolve();
       });

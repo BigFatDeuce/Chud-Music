@@ -4,7 +4,8 @@ import { useCanvasFx } from './Fx';
 import { supportsHtmlInCanvas } from './canvasui/Glitch';
 import { AsciiSweep } from './canvasui/AsciiSweep';
 import { RetroDither } from './canvasui/RetroDither';
-import logo from '@/assets/logo.svg';
+// (a file: AsciiObject fetches it, and the page's security policy refuses the data: address of an inlined one)
+import logo from '@/assets/logo.svg?no-inline';
 
 // Skin "Signal": dark, with old-school signal glitches — few and targeted, each one at a
 // precise spot, only with Effets = Complets, and falling back to plain HTML everywhere:

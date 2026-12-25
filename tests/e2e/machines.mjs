@@ -9,7 +9,7 @@
 // 3. An update is known; a later check fails (offline): the update stays offered.
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { cleanup, createSuite, gotoNav, launch, music, npTitle, sleep, tempDir } from './harness.mjs';
+import { cleanup, createSuite, elapsed, gotoNav, launch, music, npTitle, sleep, tempDir, until } from './harness.mjs';
 
 const t = createSuite('machines');
 const profiles = [];
@@ -58,6 +58,23 @@ try {
   await win.locator('.play-btn').dblclick();
   await win.waitForFunction(() => document.querySelector('.play-btn')?.dataset.playing !== undefined, null, { timeout: 15000 }).catch(() => {});
   t.check('the track given up plays when asked again (a double click is one request)', (await isPlaying()) && (await npTitle(win)) === 'Fractale' && (await label()) === 'Pause', `${await label()} — ${await npTitle(win)}`);
+
+  // ── 1c. the time, the seek bar and "previous" are about the track on its way, not the one before
+  await until(async () => (await elapsed(win)) >= 4);
+  await win.locator('.tl-row:has-text("Boulevard des Ondes")').locator('.t-title').dblclick();
+  await sleep(600);
+  t.check('while a track loads, its own time is shown', (await npTitle(win)) === 'Boulevard des Ondes' && !(await isPlaying()) && (await elapsed(win)) === 0, `${await npTitle(win)} ${await elapsed(win)} s`);
+  const bar = await win.locator('.seek-row .slider').boundingBox();
+  await win.mouse.click(bar.x + bar.width / 2, bar.y + bar.height / 2);
+  await until(isPlaying);
+  await sleep(600);
+  const at = await elapsed(win);
+  t.check('…a click on the seek bar meanwhile: it starts from there', (await npTitle(win)) === 'Boulevard des Ondes' && at >= 17 && at <= 20, `${at} s of 35`);
+  await win.locator('.tl-row:has-text("Fractale")').locator('.t-title').dblclick();
+  await sleep(600);
+  await win.locator('button[aria-label="Précédent"]').click();
+  await until(isPlaying);
+  t.check('…"previous" goes back in the list', (await npTitle(win)) === 'Boulevard des Ondes' && (await elapsed(win)) <= 2, `${await npTitle(win)} ${await elapsed(win)} s`);
   await app.close();
   delete process.env.CHUD_SLOW_RESOLVE_MS;
 

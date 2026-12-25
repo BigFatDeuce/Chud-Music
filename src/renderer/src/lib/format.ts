@@ -18,3 +18,6 @@ export function fmtTotal(sec: number): string {
 export function basename(p: string): string {
   return p.split(/[\\/]/).pop() ?? p;
 }
+
+/** What went wrong, for the person: an error of the main process comes wrapped in Electron's own words. */
+export const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');

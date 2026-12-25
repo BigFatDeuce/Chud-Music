@@ -1,12 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync, renameSync } from 'node:fs';
-import { access, readdir, stat, unlink, utimes } from 'node:fs/promises';
+import { access, readdir, rm, stat, unlink, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
 import type { PlayableSource, Track } from '@shared/types';
 import { needsTranscode } from '@shared/audio-formats';
 import { cacheDir } from './paths';
-import { ffmpegPath } from './ffmpeg';
+import { startFfmpeg } from './ffmpeg';
 import { testOffline } from './netpath';
 import { guessFromFilename, localId, readFileMeta } from './metadata';
 import { allowPath, fileUrl } from './protocol';
@@ -70,7 +69,16 @@ async function trim(keep: string): Promise<void> {
   }
 }
 
+/** Conversions cut short (the app closed meanwhile): what they left is of no use. Once per start. */
+let swept: Promise<void> | null = null;
+const sweep = () =>
+  (swept ??= (async () => {
+    const dir = cacheDir('transcode');
+    for (const f of await readdir(dir).catch(() => [])) if (f.endsWith('.part')) await rm(join(dir, f), { force: true }).catch(() => {});
+  })());
+
 async function transcode(path: string): Promise<string> {
+  await sweep();
   const out = join(cacheDir('transcode'), `${await keyFor(path)}.flac`);
   if (existsSync(out)) {
     void utimes(out, new Date(), new Date()).catch(() => {}); // used last: kept longest
@@ -80,9 +88,9 @@ async function transcode(path: string): Promise<string> {
   if (running) return running;
   const tmp = `${out}.part`;
   const p = new Promise<string>((resolve, reject) => {
-    const proc = spawn(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-y', '-i', path, '-vn', '-map_metadata', '-1', '-c:a', 'flac', '-f', 'flac', tmp], { windowsHide: true });
+    const proc = startFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-i', path, '-vn', '-map_metadata', '-1', '-c:a', 'flac', '-f', 'flac', tmp]);
     let err = '';
-    proc.stderr.on('data', (d) => (err += d));
+    proc.stderr.on('data', (d) => (err = (err + d).slice(-4000)));
     proc.on('error', (e) => reject(new Error((e as NodeJS.ErrnoException).code === 'ENOENT' ? tr('main.noFfmpeg') : e.message)));
     proc.on('close', (code) => {
       if (code === 0) {
@@ -93,7 +101,10 @@ async function transcode(path: string): Promise<string> {
         } catch (e) {
           reject(e instanceof Error ? e : new Error(String(e)));
         }
-      } else reject(new Error(err.trim().split('\n').pop() || tr('main.unreadable')));
+      } else {
+        void rm(tmp, { force: true }).catch(() => {});
+        reject(new Error(err.trim().split('\n').pop() || tr('main.unreadable')));
+      }
     });
   }).finally(() => inflight.delete(out));
   inflight.set(out, p);

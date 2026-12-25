@@ -19,8 +19,8 @@ for (let a = 1; a <= 5; a++) {
 }
 const mode = (m, rest = '') => app.evaluate((_e, [m, rest]) => { process.env.CHUD_TEST_COVERS = m; process.env.CHUD_TEST_COVERS_REST_MS = rest; }, [m, rest]);
 const search = async (timeout = 30000) => {
+  const t0 = Date.now(); // before asking: the search is under way when the answer comes back
   await win.evaluate(() => void window.chud.library.findCovers());
-  const t0 = Date.now();
   let st;
   await sleep(150);
   while (Date.now() - t0 < timeout) {

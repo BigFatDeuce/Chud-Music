@@ -2,7 +2,7 @@
 // playlist, and the drop targets for files dragged in from Explorer.
 import { cpSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { cleanup, createSuite, gotoNav, launch, music, shots, sleep, tempDir, waitScanIdle, showPlaylists } from './harness.mjs';
+import { cleanup, createSuite, gotoNav, launch, music, shots, showPlaylists, sleep, tempDir, until, waitScanIdle } from './harness.mjs';
 
 const t = createSuite('manage');
 const profile = tempDir('chud-manage-');
@@ -128,8 +128,7 @@ try {
   t.check('over the sidebar entry too', (await win.locator(`.side-item.drop-target[data-drop-playlist="${plId}"]`).count()) === 1);
   await win.screenshot({ path: join(shots, 'manage-07-drop-tab.png') });
   await dragFiles('.page-host', 'drop');
-  await sleep(300);
-  t.check('overlay gone after the drop', (await win.locator('.drop-overlay').count()) === 0);
+  t.check('overlay gone after the drop', await until(async () => (await win.locator('.drop-overlay').count()) === 0, 3000));
 
   await app.close();
   app = null;

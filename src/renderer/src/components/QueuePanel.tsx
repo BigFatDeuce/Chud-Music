@@ -9,6 +9,7 @@ import { createPlaylistWith, addToPlaylistItems } from '@/lib/track-actions';
 import { fmtTime } from '@/lib/format';
 import { showMenu } from './ContextMenu';
 import { CoverArt } from './CoverArt';
+import { NowBars } from './NowBars';
 import { locale, tr } from '@shared/i18n';
 
 export const useQueuePanel = create<{ open: boolean; toggle(): void }>((set, get) => ({
@@ -42,8 +43,9 @@ function Row({ t, onPlay, onRemove, children, selected, ...rest }: { t: Track; o
   );
 }
 
-/** Rows of the list shown at first, and added by "show more" (the list may hold 100 000 tracks). */
+/** Rows shown at first of the queue and of the list, and added by "show more" (either may hold 100 000 tracks). */
 const PAGE = 50;
+const MORE = 200;
 
 /**
  * "Up next" (consumed before the list continues) and what remains of the list, both editable:
@@ -55,6 +57,7 @@ export function QueuePanel() {
   const { current, upNext, ctx, fromQueue, removeQueued, moveQueued, clearQueue, clearAll, playQueued, jumpTo, enqueue, removeFromContext, moveInContext } = usePlayer();
   const [dropAt, setDropAt] = useState<string | null>(null);
   const [shown, setShown] = useState(PAGE);
+  const [shownNext, setShownNext] = useState(PAGE);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
 
@@ -63,6 +66,7 @@ export function QueuePanel() {
     setPicked((p) => (p.size ? new Set([...p].filter((k) => k.startsWith('q'))) : p));
   }, [ctx?.tabId, ctx?.pos, ctx?.order]);
   useEffect(() => setShown(PAGE), [ctx?.tabId, open]);
+  useEffect(() => setShownNext(PAGE), [open]);
 
   const left = ctx ? ctx.order.length - ctx.pos - 1 : 0;
   const rest = ctx ? ctx.order.slice(ctx.pos + 1, ctx.pos + 1 + shown).map((i, k) => ({ track: ctx.tracks[i]!, pos: ctx.pos + 1 + k })) : [];
@@ -96,9 +100,14 @@ export function QueuePanel() {
   /** The rows an action on this row is about: the selection when the row is part of it. */
   const group = (id: string) => (picked.has(id) ? sel.map((r) => r.id) : [id]);
 
+  const tracksOf = (ids: string[]) => {
+    const wanted = new Set(ids);
+    return rows.filter((r) => wanted.has(r.id)).map((r) => r.track);
+  };
+
   const drag = (e: React.DragEvent, id: string) => {
     const ids = group(id);
-    startDrag(e, { tracks: rows.filter((r) => ids.includes(r.id)).map((r) => r.track), fromQueue: keysOf(ids), fromContext: posOf(ids) });
+    startDrag(e, { tracks: tracksOf(ids), fromQueue: keysOf(ids), fromContext: posOf(ids) });
   };
   const onDrop = (e: React.DragEvent, at: number) => {
     if (!isTrackDrag(e)) return;
@@ -111,11 +120,11 @@ export function QueuePanel() {
     if (p.fromQueue?.length && !p.fromContext?.length) return moveQueued(p.fromQueue, at);
     // from the list, from elsewhere, or both: the new items go where they were dropped
     const keys = new Set(p.fromQueue ?? []);
-    const before = usePlayer.getState().upNext;
+    const before = new Set(usePlayer.getState().upNext);
     const outside = p.fromContext?.length ? p.tracks.slice(keys.size) : p.tracks;
     if (p.fromContext?.length) removeFromContext(p.fromContext);
     enqueue(outside);
-    const added = usePlayer.getState().upNext.filter((q) => !before.includes(q)).map((q) => q.key);
+    const added = usePlayer.getState().upNext.filter((q) => !before.has(q)).map((q) => q.key);
     moveQueued([...keys, ...added], at);
   };
   const onDropList = (e: React.DragEvent, at: number) => {
@@ -140,7 +149,7 @@ export function QueuePanel() {
   };
   const menu = (e: React.MouseEvent, id: string, play: () => void) => {
     const ids = group(id);
-    const tracks = rows.filter((r) => ids.includes(r.id)).map((r) => r.track);
+    const tracks = tracksOf(ids);
     showMenu(e, [
       ...(ids.length === 1 ? [{ label: tr('common.play'), onSelect: play, hint: tr('menu.doubleClick') }] : []),
       { label: tr('menu.addToPlaylist'), icon: <ListPlus size={15} />, submenu: addToPlaylistItems(tracks) },
@@ -193,7 +202,7 @@ export function QueuePanel() {
             {current && (
               <>
                 <h4>{tr('queue.now')}{fromQueue ? tr('queue.fromQueue') : ctx ? ` · ${ctx.label}` : ''}</h4>
-                <Row t={current}><span className="eq-bars"><i /><i /><i /></span></Row>
+                <Row t={current}><NowBars /></Row>
               </>
             )}
             <h4 className="queue-section">
@@ -205,7 +214,7 @@ export function QueuePanel() {
               )}
             </h4>
             {upNext.length === 0 && <p className="queue-empty">{tr('queue.empty')}</p>}
-            {upNext.map((q, k) => {
+            {upNext.slice(0, shownNext).map((q, k) => {
               const id = `q${q.key}`;
               return (
                 <div key={id} className="q-slot">
@@ -227,6 +236,9 @@ export function QueuePanel() {
                 </div>
               );
             })}
+            {upNext.length > shownNext && (
+              <button className="btn ghost queue-more" onClick={() => setShownNext(shownNext + MORE)}>{tr('queue.more', { n: upNext.length - shownNext })}</button>
+            )}
             {rest.length > 0 && (
               <>
                 <h4 className="queue-section">{tr('queue.nextIn', { name: ctx!.label })}</h4>
@@ -253,7 +265,7 @@ export function QueuePanel() {
                   );
                 })}
                 {left > rest.length && (
-                  <button className="btn ghost queue-more" onClick={() => setShown(shown + 200)}>{tr('queue.more', { n: left - rest.length })}</button>
+                  <button className="btn ghost queue-more" onClick={() => setShown(shown + MORE)}>{tr('queue.more', { n: left - rest.length })}</button>
                 )}
               </>
             )}

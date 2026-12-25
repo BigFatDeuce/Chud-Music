@@ -8,7 +8,7 @@ import { useLibrary } from '@/store/library';
 import { usePlaylists } from '@/store/playlists';
 import { useTabs } from '@/store/tabs';
 import { toast } from '@/store/toasts';
-import { fmtTotal } from '@/lib/format';
+import { errorText, fmtTotal } from '@/lib/format';
 import { tr, type Key } from '@shared/i18n';
 
 // Smart playlists: created from a ready-made one or from scratch, and changed later. The preview
@@ -138,7 +138,7 @@ function Editor({ id, name: name0, spec: spec0 }: { id: number | null; name: str
       }
     } catch (e) {
       setBusy(false);
-      toast({ kind: 'error', title: tr('smart.saveFailed'), body: e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : String(e) });
+      toast({ kind: 'error', title: tr('smart.saveFailed'), body: errorText(e) });
     }
   };
 

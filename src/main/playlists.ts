@@ -1,18 +1,20 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { readdirSync, rmSync } from 'node:fs';
+import { readFile, rename as renameFile, rm, stat, writeFile } from 'node:fs/promises';
 import { writeFileAtomic } from './atomic-write';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { PlaylistDetail, PlaylistSummary, Track } from '@shared/types';
 import { cleanSpec, smartQuery, type SmartSpec } from '@shared/smart';
 import { fold, getDb, tx, sql } from './db';
-import { readFileMeta } from './metadata';
+import { localId, readFileMeta } from './metadata';
 import { log } from './log';
 import { cacheDir, playlistCoversDir } from './paths';
 import { forgetThumbs, isPlaylistThumb, playlistCoverUrl } from './protocol';
 import { ensureTrackRow, metaToTrack, rowToTrack, TRACK_COLUMNS, type TrackRow } from './tracks';
-import { tr } from '@shared/i18n';
+import { getLang, tr } from '@shared/i18n';
 import { m3uVideoId } from '@shared/links';
+import { decodeText, parseM3u, pathsOf, type M3uEntry } from '@shared/m3u';
 import { norm } from './youtube';
 
 // Saved playlists. Only explicit user actions change them: opening files, playing, or
@@ -43,13 +45,17 @@ function coverRank(id: number, url: string): number {
   return h >>> 0;
 }
 
-export function list(): PlaylistSummary[] {
-  const rows = sql(
-      `SELECT p.id, p.name, p.updated_at, p.cover, p.smart, COUNT(i.id) AS count, COALESCE(SUM(t.duration_sec), 0) AS dur
-       FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id LEFT JOIN tracks t ON t.id = i.track_id
-       GROUP BY p.id ORDER BY p.name COLLATE NOCASE`,
-    )
-    .all() as { id: number; name: string; updated_at: number; cover: string | null; smart: string | null; count: number; dur: number }[];
+interface PlaylistRow { id: number; name: string; updated_at: number; cover: string | null; smart: string | null; count: number; dur: number }
+const SUMMARY = (where: string) =>
+  `SELECT p.id, p.name, p.updated_at, p.cover, p.smart, COUNT(i.id) AS count, COALESCE(SUM(t.duration_sec), 0) AS dur
+   FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id LEFT JOIN tracks t ON t.id = i.track_id
+   ${where} GROUP BY p.id ORDER BY p.name COLLATE NOCASE`;
+
+export const list = (): PlaylistSummary[] => summaries(sql(SUMMARY('')).all() as unknown as PlaylistRow[]);
+/** One playlist, without its tracks. */
+export const summary = (id: number): PlaylistSummary | null => summaries(sql(SUMMARY('WHERE p.id = ?')).all(id) as unknown as PlaylistRow[])[0] ?? null;
+
+function summaries(rows: PlaylistRow[]): PlaylistSummary[] {
   const coverStmt = sql(
     `SELECT DISTINCT t.source, t.cover_ref FROM playlist_items i JOIN tracks t ON t.id = i.track_id
      WHERE i.playlist_id = ? AND t.cover_ref IS NOT NULL`,
@@ -68,13 +74,13 @@ export function list(): PlaylistSummary[] {
 }
 
 export function get(id: number): PlaylistDetail | null {
-  const summary = list().find((p) => p.id === id);
-  if (!summary) return null;
-  if (summary.smart) return { ...summary, tracks: smartTracks(summary.smart) };
+  const sum = summary(id);
+  if (!sum) return null;
+  if (sum.smart) return { ...sum, tracks: smartTracks(sum.smart) };
   const rows = sql(`SELECT i.id AS entry_id, ${TRACK_COLUMNS.split(', ').map((c) => `t.${c}`).join(', ')}
               FROM playlist_items i JOIN tracks t ON t.id = i.track_id WHERE i.playlist_id = ? ORDER BY i.position`)
     .all(id) as unknown as (TrackRow & { entry_id: number })[];
-  return { ...summary, tracks: rows.map((r) => ({ ...rowToTrack(r), entryId: r.entry_id })) };
+  return { ...sum, tracks: rows.map((r) => ({ ...rowToTrack(r), entryId: r.entry_id })) };
 }
 
 export function create(name: string, tracks: Track[] = []): number {
@@ -422,17 +428,29 @@ const exportable = (t: Track): ExportedTrack => ({
   ...(t.source === 'local' ? { path: t.path } : { videoId: t.videoId, coverUrl: t.coverUrl }),
 });
 
-export function exportJson(ids: number[], file: string): void {
+/** The file an export replaces (last month's…) only goes once the new one is written whole. */
+async function save(file: string, text: string): Promise<void> {
+  const part = `${file}.part`;
+  try {
+    await writeFile(part, text, 'utf8');
+    await renameFile(part, file);
+  } catch (e) {
+    await rm(part, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
+export async function exportJson(ids: number[], file: string): Promise<void> {
   const data: ChudPlaylistFile = {
     format: 'chud-music-playlists',
     version: 1,
     exportedAt: new Date().toISOString(),
     playlists: ids.map((id) => get(id)!).filter(Boolean).map((p) => ({ name: p.name, tracks: p.tracks.map(exportable), ...(p.smart ? { smart: p.smart } : {}) })),
   };
-  writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+  await save(file, JSON.stringify(data, null, 2));
 }
 
-export function exportM3u(id: number, file: string): { skipped: number } {
+export async function exportM3u(id: number, file: string): Promise<{ skipped: number }> {
   const p = get(id);
   if (!p) throw new Error(tr('main.plNotFound'));
   const lines = ['#EXTM3U', `#PLAYLIST:${p.name}`];
@@ -444,50 +462,82 @@ export function exportM3u(id: number, file: string): { skipped: number } {
     else if (t.videoId) lines.push(`#EXTINF:${secs},${label}`, `https://music.youtube.com/watch?v=${t.videoId}`);
     else skipped++;
   }
-  writeFileSync(file, lines.join('\r\n') + '\r\n', 'utf8');
+  await save(file, lines.join('\r\n') + '\r\n');
   return { skipped };
 }
 
 /** Imports one file; resolves to the number of playlists created. */
 export async function importFile(file: string): Promise<number> {
-  const text = readFileSync(file, 'utf8').replace(/^﻿/, '');
-  if (/\.json$/i.test(file)) {
-    const data = JSON.parse(text) as ChudPlaylistFile;
-    if (data.format !== 'chud-music-playlists') throw new Error(tr('main.notChudJson'));
-    for (const p of data.playlists) {
-      const spec = p.smart ? cleanSpec(p.smart) : null;
-      if (spec) {
-        createSmart(p.name, spec);
-        continue;
-      }
-      const tracks = p.tracks
-        .filter((t) => (t.source === 'local' ? !!t.path : !!t.videoId))
-        .map((t): Track => ({ ...t, id: '', available: true, coverUrl: t.source === 'youtube' ? t.coverUrl ?? null : null }));
-      create(p.name, tracks);
-    }
-    return data.playlists.length;
-  }
+  const text = decodeText(await readFile(file), getLang());
+  if (/\.json$/i.test(file)) return importJson(text);
   // M3U / M3U8: local paths (relative to the playlist file) and YouTube Music links
-  const base = dirname(file);
-  const name = /#PLAYLIST:(.+)/.exec(text)?.[1]?.trim() ?? file.split(/[\\/]/).pop()!.replace(/\.m3u8?$/i, '');
-  const tracks: Track[] = [];
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    // the same reading as a pasted link (shared/links.ts): not a pattern found anywhere in the line
-    const videoId = m3uVideoId(line);
-    if (videoId) {
-      tracks.push({ id: '', source: 'youtube', videoId, title: tr('main.ytTrack'), artist: null, album: null, durationSec: null, coverUrl: null, available: true });
-      continue;
+  const { name, entries } = parseM3u(text);
+  const tracks = new Array<Track | null>(entries.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (next < entries.length) {
+      const i = next++;
+      tracks[i] = await m3uTrack(entries[i]!, dirname(file));
     }
-    const path = isAbsolute(line) ? line : resolve(base, line);
+  }));
+  create(name ?? basename(file).replace(/\.m3u8?$/i, ''), tracks.filter((t) => t !== null) as Track[]);
+  return 1;
+}
+
+/** One line of an M3U playlist; null when it is neither a file nor a YouTube Music link. */
+async function m3uTrack(e: M3uEntry, base: string): Promise<Track | null> {
+  // the same reading as a pasted link (shared/links.ts): not a pattern found anywhere in the line
+  const videoId = m3uVideoId(e.target);
+  if (videoId) return { id: '', source: 'youtube', videoId, title: e.title ?? tr('main.ytTrack'), artist: e.artist, album: null, durationSec: e.seconds, coverUrl: null, available: true };
+  const paths = pathsOf(e.target, urlToPath, process.platform === 'win32').map((p) => (isAbsolute(p) ? p : resolve(base, p)));
+  if (!paths.length) return null;
+  for (const path of paths) {
+    const known = sql(`SELECT ${TRACK_COLUMNS} FROM tracks WHERE id = ? AND available = 1`).get(localId(path)) as unknown as TrackRow | undefined;
+    if (known) return rowToTrack(known); // in the library: its tags are known, the file is not read again
+  }
+  for (const path of paths) {
     try {
-      tracks.push(metaToTrack(await readFileMeta(path, cacheDir('covers'))));
+      return metaToTrack(await readFileMeta(path, cacheDir('covers')));
     } catch {
-      // missing file: keep it in the playlist, flagged unavailable, rather than silently dropping it
-      tracks.push({ id: '', source: 'local', path, title: path.split(/[\\/]/).pop()!, artist: null, album: null, durationSec: null, coverUrl: null, available: false });
+      /* not there under this name */
     }
   }
-  create(name, tracks);
-  return 1;
+  // missing file: keep it in the playlist, flagged unavailable, rather than silently dropping it
+  return { id: '', source: 'local', path: paths[0], title: e.title ?? basename(paths[0]!), artist: e.artist, album: null, durationSec: e.seconds, coverUrl: null, available: false };
+}
+
+function urlToPath(url: string): string | null {
+  try {
+    return fileURLToPath(url);
+  } catch {
+    return null; // a file of another machine
+  }
+}
+
+const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+/** Pictures of YouTube Music tracks: YouTube's own servers only (a file from somebody else cannot call another one). */
+const YT_PICTURE = /^https:\/\/([\w-]+\.)*(googleusercontent|ytimg|ggpht)\.com\//;
+
+function importedTrack(t: Partial<ExportedTrack>): Track | null {
+  const about = { id: '', title: str(t.title) ?? tr('main.untitled'), artist: str(t.artist), album: str(t.album), durationSec: typeof t.durationSec === 'number' ? t.durationSec : null, available: true };
+  if (t.source === 'local') return str(t.path) ? { ...about, source: 'local', path: t.path, coverUrl: null } : null;
+  if (t.source !== 'youtube' || !/^[\w-]{6,20}$/.test(t.videoId ?? '')) return null;
+  return { ...about, source: 'youtube', videoId: t.videoId, coverUrl: YT_PICTURE.test(t.coverUrl ?? '') ? t.coverUrl! : null };
+}
+
+function importJson(text: string): number {
+  let data: Partial<ChudPlaylistFile> | null = null;
+  try {
+    data = JSON.parse(text) as ChudPlaylistFile;
+  } catch {
+    /* said below */
+  }
+  if (data?.format !== 'chud-music-playlists' || !Array.isArray(data.playlists)) throw new Error(tr('main.notChudJson'));
+  for (const p of data.playlists) {
+    const name = str(p?.name) ?? tr('pl.new');
+    const spec = p?.smart ? cleanSpec(p.smart) : null;
+    if (spec) createSmart(name, spec);
+    else create(name, (Array.isArray(p?.tracks) ? p.tracks : []).map((t) => importedTrack(t ?? {})).filter((t) => t !== null) as Track[]);
+  }
+  return data.playlists.length;
 }

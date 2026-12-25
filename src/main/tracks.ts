@@ -1,9 +1,9 @@
 import { access } from 'node:fs/promises';
 import type { Track } from '@shared/types';
-import { getDb, sql } from './db';
+import { sql } from './db';
 import { localId, type FileMeta } from './metadata';
 import { foundCoverRef } from './covers';
-import { allowPath, coverUrl } from './protocol';
+import { coverUrl } from './protocol';
 import { tr } from '@shared/i18n';
 
 // Track rows ⇄ Track objects. A local track is identified by its path, a YouTube track by
@@ -61,7 +61,6 @@ const bitrateOf = (r: TrackRow): number | null => (r.file_size && r.duration_sec
 
 export function rowToTrack(r: TrackRow): Track {
   const available = r.available === 1;
-  if (r.source === 'local' && r.path && available) allowPath(r.path);
   // a local file without its own cover may have one found online (covers.ts)
   const ref = r.cover_ref ?? (r.source === 'local' ? foundCoverRef(r.id) : undefined);
   const cover = ref ? (r.source === 'local' ? coverUrl(ref) : ref) : null;

@@ -1,20 +1,21 @@
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
-import { ElectronBlocker } from '@ghostery/adblocker-electron';
+import type { ElectronBlocker } from '@ghostery/adblocker-electron';
 import type { AdblockList, AdblockStatus } from '@shared/types';
 import { adblockFlags, adblockMachine, type AdblockEvent, type AdblockPhase } from '@shared/machines';
+import { log } from './log';
 import { cacheDir } from './paths';
 import { ytGuest } from './yt-player';
-import type { BuildRequest } from './adblock-worker';
+import type { BuildRequest, Built } from './adblock-worker';
 import workerPath from './adblock-worker?modulePath';
 import { tr } from '@shared/i18n';
 
 /** Parses the lists in a worker thread; resolves to the serialized engine. */
-function build(req: BuildRequest): Promise<Uint8Array> {
+function build(req: BuildRequest): Promise<Built> {
   return new Promise((resolve, reject) => {
     const w = new Worker(workerPath, { workerData: req });
-    w.once('message', (bin: Uint8Array) => resolve(bin));
+    w.once('message', (built: Built) => resolve(built));
     w.once('error', reject);
     w.once('exit', (code) => code !== 0 && reject(new Error(tr('ab.engineStopped', { code: String(code) }))));
   });
@@ -32,6 +33,8 @@ function build(req: BuildRequest): Promise<Uint8Array> {
 const CATALOGUE = 'https://raw.githubusercontent.com/gorhill/uBlock/master/assets/assets.json';
 const RESOURCES = 'https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/ublock-origin/resources.json';
 const CHECK_EVERY = 3600 * 1000;
+/** Raised when engines are made differently (adblock-rules.ts): one saved by an earlier version is made again. */
+const BUILD = 2;
 /** uBlock Origin's default lists (no malware/regional ones: the session only plays YouTube). */
 const GROUPS = new Set(['default', 'ads', 'privacy']);
 /** Used when the catalogue itself cannot be read. */
@@ -57,6 +60,9 @@ interface Manifest {
   lists: AdblockList[];
   builtAt: number | null;
   checkedAt: number | null;
+  /** How the saved engine was made (nothing before 1.5: YouTube's own streams could be blocked), and its rules. */
+  build?: number;
+  filters: number;
 }
 
 let ses: Electron.Session | null = null;
@@ -64,6 +70,9 @@ let blocker: ElectronBlocker | null = null;
 let notify: (s: AdblockStatus) => void = () => {};
 let timer: ReturnType<typeof setInterval> | null = null;
 let checking: Promise<boolean> | null = null;
+let started: Promise<void> | null = null;
+/** YouTube Music was used since the app started. */
+let needed = false;
 // Where the filter engine is: the states and the events each one takes are the table of
 // shared/machines.ts. What the interface shows (active, checking, waiting) follows from it and
 // from the "enabled" setting: adblockFlags.
@@ -79,6 +88,14 @@ const status: Omit<AdblockStatus, 'active' | 'checking' | 'waiting'> = { enabled
 
 export const adblockStatus = (): AdblockStatus => ({ ...status, ...adblockFlags(phase, status.enabled && !!ses), enabled: status.enabled, lists: [...status.lists] });
 const changed = () => notify(adblockStatus());
+/** The counter of blocked requests moves many times a second while a video loads: once a second is enough. */
+let soon: ReturnType<typeof setTimeout> | null = null;
+const changedSoon = () => {
+  soon ??= setTimeout(() => {
+    soon = null;
+    changed();
+  }, 1000);
+};
 
 const dir = () => cacheDir('adblock');
 const manifestFile = () => join(dir(), 'manifest.json');
@@ -89,7 +106,7 @@ async function readManifest(): Promise<Manifest> {
   try {
     return JSON.parse(await readFile(manifestFile(), 'utf8')) as Manifest;
   } catch {
-    return { sources: {}, lists: [], builtAt: null, checkedAt: null };
+    return { sources: {}, lists: [], builtAt: null, checkedAt: null, filters: 0 };
   }
 }
 
@@ -113,7 +130,7 @@ async function fetchSource(m: Manifest, id: string, urls: string[]): Promise<{ c
       if (res.status === 304 && hasCache) return { changed: false };
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
-      if (text.length < 100) throw new Error('liste vide');
+      if (text.length < 100) throw new Error('empty list');
       const cached = hasCache ? await readFile(sourceFile(id), 'utf8').catch(() => null) : null;
       await mkdir(join(dir(), 'lists'), { recursive: true });
       await writeFile(sourceFile(id), text);
@@ -142,14 +159,17 @@ async function catalogue(m: Manifest): Promise<{ id: string; title: string; urls
   }
 }
 
-function attach(next: ElectronBlocker): void {
+/** The blocker itself is only loaded once there is an engine: never for someone who does not open YouTube Music. */
+const open = async (engine: Uint8Array): Promise<ElectronBlocker> => (await import('@ghostery/adblocker-electron')).ElectronBlocker.deserialize(engine);
+
+function attach(next: ElectronBlocker, filters: number): void {
   next.on('request-blocked', () => {
     status.blocked++;
-    changed();
+    changedSoon();
   });
   const old = blocker;
   blocker = next;
-  status.filters = next.getFilters().networkFilters.length + next.getFilters().cosmeticFilters.length;
+  status.filters = filters;
   if (ses && old?.isBlockingEnabled(ses)) old.disableBlockingInSession(ses);
   if (ses && status.enabled) next.enableBlockingInSession(ses);
 }
@@ -172,11 +192,12 @@ export function checkLists(): Promise<boolean> {
       const listSetChanged = ok.map((x) => x.l.id).join() !== m.lists.map((l) => l.id).join();
       const rebuild = !blocker || listSetChanged || !!resources?.changed || ok.some((x) => x.r.value.changed);
       if (rebuild) {
-        const bin = await build({ lists: ok.map((x) => sourceFile(x.l.id)), resources: resources ? sourceFile('resources') : null });
-        await writeFile(engineFile(), bin);
-        const engine = ElectronBlocker.deserialize(bin);
-        m.builtAt = Date.now();
-        attach(engine);
+        const built = await build({ lists: ok.map((x) => sourceFile(x.l.id)), resources: resources ? sourceFile('resources') : null });
+        if (built.dropped.length) log('warn', 'adblock', `${built.dropped.length} rule(s) left out, they would stop the player itself: ${built.dropped.slice(0, 5).join('  ').slice(0, 600)}`);
+        await writeFile(engineFile(), built.engine);
+        const engine = await open(built.engine);
+        Object.assign(m, { builtAt: Date.now(), build: BUILD, filters: built.filters });
+        attach(engine, built.filters);
       }
       m.lists = ok.map((x) => ({ id: x.l.id, title: x.l.title, updatedAt: m.sources[x.l.id]?.fetchedAt ?? null }));
       m.checkedAt = Date.now();
@@ -200,29 +221,28 @@ export function checkLists(): Promise<boolean> {
 /**
  * Starts from the engine saved last time (instant, works offline), then checks the lists.
  * With no saved engine (first use), nothing is downloaded or built until YouTube Music is
- * actually used (adblockNeeded): someone who never opens it never pays for the engine.
+ * actually used (adblockNeeded): someone who never opens it never pays for the engine. Switched
+ * off, nothing is read nor downloaded at all.
  */
 async function start(): Promise<void> {
   const m = await readManifest();
-  try {
-    const engine = ElectronBlocker.deserialize(await readFile(engineFile()));
-    attach(engine);
+  // the saved one, unless an earlier version of the app or of the library made it
+  const engine = m.build === BUILD ? await readFile(engineFile()).then(open).catch(() => null) : null;
+  if (engine) {
+    attach(engine, m.filters);
     go('LOADED');
     Object.assign(status, { lists: m.lists, listsUpdatedAt: m.builtAt, listsCheckedAt: m.checkedAt });
-    changed();
-    await checkLists();
-  } catch {
-    /* first use, or an engine from an older library version: built when YouTube Music is used */
-    go('NO_ENGINE');
-    changed();
-  }
-  timer ??= setInterval(() => void (blocker && checkLists()), CHECK_EVERY);
+  } else go('NO_ENGINE');
+  changed();
+  timer = setInterval(() => void (status.enabled && blocker && checkLists()), CHECK_EVERY);
   timer.unref?.();
+  if (engine || m.builtAt) await checkLists();
 }
 
 /** YouTube Music is about to be used: build the engine now if it was never built. */
 export function adblockNeeded(): void {
-  if (blocker || checking) return;
+  needed = true;
+  if (!status.enabled || blocker || checking) return;
   void checkLists();
 }
 
@@ -237,7 +257,7 @@ export function initAdblock(youtubeSession: Electron.Session, enabled: boolean, 
   ses = youtubeSession;
   notify = onStatus;
   status.enabled = enabled;
-  void start();
+  if (enabled) started = start();
   // Diagnostic: YouTube's own player marks itself "ad-showing" while an ad runs. Reading that
   // flag is the only honest way to tell whether ads still get through.
   let showing = false;
@@ -257,6 +277,7 @@ export function initAdblock(youtubeSession: Electron.Session, enabled: boolean, 
 export function setAdblockEnabled(enabled: boolean): void {
   if (status.enabled === enabled) return;
   status.enabled = enabled;
+  if (enabled) void (started ??= start()).then(() => needed && adblockNeeded());
   apply();
   changed();
 }

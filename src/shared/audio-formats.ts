@@ -31,3 +31,6 @@ export function needsTranscode(path: string, codec: string | null | undefined): 
   if (!codec) return false; // unknown: let Chromium try, the engine falls back on error
   return !NATIVE_CODEC_PATTERNS.some((re) => re.test(codec));
 }
+
+/** Files taken from the folders opened or dropped at once (a library folder has no limit). */
+export const MAX_OPENED = 20_000;

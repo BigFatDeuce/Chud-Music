@@ -4,7 +4,8 @@ import { writeFileAtomicSync } from './atomic-write';
 import { stat } from 'node:fs/promises';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
-import { cacheDir, playlistCoversDir } from './paths';
+import { sql } from './db';
+import { cacheDir, cachePath, playlistCoversDir } from './paths';
 import { testOffline } from './netpath';
 import { serve } from './radio-shift';
 import { ytSchemePrivilege } from './yt-player';
@@ -12,19 +13,24 @@ import { parseRange } from '@shared/http-range';
 
 // chud-media://file/<encoded path>  — audio files, with Range support (needed for seeking)
 // chud-media://cover/<name>         — cover art extracted into the cache
-// Only paths the app itself opened are served: the UI cannot read arbitrary files.
+// Only files the app knows are served: the UI cannot read arbitrary files.
 
 export const SCHEME = 'chud-media';
 
 const allowed = new Set<string>();
-const allowedAsGiven = new Set<string>();
 const norm = (p: string) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
 
-/** Called for every library track at each reload: a path seen before costs one lookup. */
+/** A file opened by the person, or about to be played (media.ts). */
 export function allowPath(p: string): void {
-  if (allowedAsGiven.has(p)) return;
-  allowedAsGiven.add(p);
   allowed.add(norm(p));
+}
+
+/** Only those, and the tracks of the database (library, playlists, history), are given out. */
+function isAllowed(p: string): boolean {
+  if (allowed.has(norm(p))) return true;
+  if (!sql('SELECT 1 FROM tracks WHERE path = ?').get(p)) return false;
+  allowPath(p);
+  return true;
 }
 
 export const fileUrl = (p: string) => `${SCHEME}://file/${encodeURIComponent(p)}`;
@@ -48,7 +54,6 @@ let onRadioTitle: (e: { url: string; title: string }) => void = () => {};
 export function setRadioTitleListener(cb: typeof onRadioTitle): void {
   onRadioTitle = cb;
 }
-export const radioUrl = (stream: string) => `${SCHEME}://radio/?u=${encodeURIComponent(stream)}`;
 
 // Small copies of covers (?s=<px>), in the cache. Decoding and resizing a full-size cover takes
 // tens of milliseconds on a slow PC and nativeImage only runs on the main thread, so it is never
@@ -63,7 +68,7 @@ let thumbGen = 0; // changes when the cache is cleaned: copies asked for before 
 // Covers and playlist pictures have their own names in the thumbnail folder ('pl-' for the latter),
 // so a small copy of one can never be served for the other.
 const stemOf = (name: string) => basename(name).replace(/\.\w+$/, '');
-const thumbPath = (path: string, size: number, playlist: boolean) => join(cacheDir('thumbs'), `${size}-${playlist ? 'pl-' : ''}${stemOf(path)}.jpg`);
+const thumbPath = (path: string, size: number, playlist: boolean) => join(cachePath('thumbs'), `${size}-${playlist ? 'pl-' : ''}${stemOf(path)}.jpg`);
 
 /** Whether this file of the thumbnail folder is a small copy of that playlist picture (also with
  *  the names used before 1.5, without 'pl-'). */
@@ -79,6 +84,7 @@ function makeThumb(path: string, size: number, out: string): void {
       noThumb.add(out);
       return;
     }
+    cacheDir('thumbs');
     writeFileAtomicSync(out, img.resize({ width: size, quality: 'good' }).toJPEG(85));
     thumbReady.add(out);
   } catch {
@@ -137,7 +143,7 @@ export function handleProtocol(): void {
     }
     let path: string;
     if (url.host === 'cover' || url.host === 'playlist-cover') {
-      const dir = url.host === 'cover' ? cacheDir('covers') : playlistCoversDir();
+      const dir = url.host === 'cover' ? cachePath('covers') : playlistCoversDir();
       path = join(dir, name);
       if (!resolve(path).startsWith(resolve(dir) + sep)) return new Response(null, { status: 403 });
       // ?s=<px>: a small copy, made once (grids of covers would otherwise decode full-size images)
@@ -152,7 +158,7 @@ export function handleProtocol(): void {
       return serve(stream, Number(url.searchParams.get('k')) || 0, from !== null && Number.isFinite(Number(from)) ? Number(from) : null, (title) => onRadioTitle({ url: stream, title }));
     } else if (url.host === 'file') {
       path = name;
-      if (!allowed.has(norm(path))) return new Response(null, { status: 403 });
+      if (!isAllowed(path)) return new Response(null, { status: 403 });
     } else {
       return new Response(null, { status: 404 });
     }

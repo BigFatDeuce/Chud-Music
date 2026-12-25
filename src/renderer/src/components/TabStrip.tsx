@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, Reorder } from 'motion/react';
 import { showMenu } from './ContextMenu';
+import { NowBars } from './NowBars';
 import { Clapperboard, AudioWaveform, CirclePlay, FileAudio, House, Library, ListMusic, Plus, Radio, Settings2, X, Check, ChevronDown, ChartColumn, MicVocal, RadioTower } from 'lucide-react';
 import type { SectionId } from '@shared/types';
 import { isPinned, SECTION_LABEL, useTabs, type Tab } from '@/store/tabs';
@@ -117,9 +118,7 @@ export function TabStrip() {
     const body = (
       <>
         {isPlaying ? (
-          <span className={`eq-bars${status !== 'playing' ? ' paused' : ''}`} aria-label={tr('common.nowPlaying')}>
-            <i /><i /><i />
-          </span>
+          <NowBars aria-label={tr('common.nowPlaying')} />
         ) : (
           <Icon size={15} />
         )}

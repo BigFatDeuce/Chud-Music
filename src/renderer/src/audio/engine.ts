@@ -55,6 +55,8 @@ const OPEN_S = 8;
 const LEAD_S = 0.6;
 /** Chromium's rate conversion filter: the samples of the file it adds before and after, on average. */
 const KERNEL = 31.5;
+/** Nothing has played for this long: the audio graph is put to rest. */
+const REST_MS = 10_000;
 
 class Deck {
   readonly audio = new Audio();
@@ -136,6 +138,7 @@ export class LocalEngine {
     });
     a.addEventListener('timeupdate', () => mine() && this.watch());
     for (const ev of ['seeked', 'emptied'] as const) a.addEventListener(ev, () => mine() && this.emit({ type: 'clock' }));
+    for (const ev of ['play', 'pause', 'emptied'] as const) a.addEventListener(ev, () => void this.run());
     a.addEventListener('error', () => {
       if (!a.getAttribute('src')) return; // src cleared on purpose
       if (mine()) this.emit({ type: 'error', code: a.error?.code ?? 0, message: a.error?.message ?? tr('err.playback') });
@@ -190,9 +193,23 @@ export class LocalEngine {
     for (const b of this.bands) node = node.connect(b);
     node.connect(this.analyser).connect(this.volumeNode).connect(ctx.destination);
     this.ctx = ctx;
+    void this.run();
     this.applyEq();
     this.applyVolume();
     if (this.sinkId !== 'default') void this.setOutput(this.sinkId);
+  }
+
+  private rest: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * The graph runs (again), and rests in a while if nothing plays by then: it computes even
+   * silence, for 4 % of a processor core, and would do so as long as the app is open.
+   */
+  private async run(): Promise<void> {
+    clearTimeout(this.rest);
+    this.rest = setTimeout(() => {
+      if (this.decks.every((d) => d.audio.paused)) void this.ctx?.suspend();
+    }, REST_MS);
+    await this.ctx?.resume();
   }
 
   on(cb: (e: EngineEvent) => void): () => void {
@@ -211,7 +228,7 @@ export class LocalEngine {
     const turn = ++this.turn;
     this.ensureGraph();
     await this.joinerReady;
-    await this.ctx!.resume();
+    await this.run();
     if (turn !== this.turn) return;
     this.reset();
     this.refused.clear();
@@ -234,7 +251,7 @@ export class LocalEngine {
 
   async play(): Promise<void> {
     this.ensureGraph();
-    await this.ctx!.resume();
+    await this.run();
     await this.audio.play();
   }
 
@@ -511,8 +528,8 @@ export class LocalEngine {
   }
 
   /** For the tests: what is chained, and how. */
-  get chainState(): { step: string | null; delay: number; fading: boolean; deck: number; joiner: boolean } {
-    return { step: this.chain?.step ?? null, delay: this.delay, fading: !!this.fading, deck: this.cur.i, joiner: !!this.joiner };
+  get chainState(): { step: string | null; delay: number; fading: boolean; deck: number; joiner: boolean; graph: AudioContextState | null } {
+    return { step: this.chain?.step ?? null, delay: this.delay, fading: !!this.fading, deck: this.cur.i, joiner: !!this.joiner, graph: this.ctx?.state ?? null };
   }
 
   // ── Levels ───────────────────────────────────────────────────────────────────────────────
@@ -542,6 +559,7 @@ export class LocalEngine {
 
   private applyVolume(): void {
     if (!this.volumeNode || !this.ctx) return;
+    void this.run(); // (a change made at rest would only be heard to glide at the next start)
     // perceptual curve + short ramp: no zipper noise while dragging the slider
     const g = this.muted ? 0 : this.volume * this.volume;
     this.volumeNode.gain.setTargetAtTime(g, this.ctx.currentTime, 0.015);
@@ -573,6 +591,7 @@ export class LocalEngine {
 
   private applyEq(): void {
     if (!this.ctx || !this.preamp || !this.eq) return;
+    void this.run();
     const t = this.ctx.currentTime;
     const on = this.eq.enabled;
     this.preamp.gain.setTargetAtTime(on ? dbToGain(this.eq.preampDb) : 1, t, 0.02);

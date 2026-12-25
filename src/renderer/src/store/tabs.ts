@@ -23,7 +23,10 @@ export const OPENED_TAB = 'files:opened';
 /** The video clip tab (one at most): what is playing, big, with its lyrics. */
 export const CLIP_TAB = 'clip';
 export const OPENED_TITLE = tr('files.title');
-const samePath = (a: string, b: string) => a.toLowerCase() === b.toLowerCase(); // Windows paths
+/** The same file, however its path is written (Windows does not tell capitals apart). */
+const pathKey = (p: string) => (window.chud.platform === 'win32' ? p.toLowerCase() : p);
+/** Each file once, those of `known` left out (and added to it). */
+const onlyNew = (paths: string[], known = new Set<string>()) => paths.filter((p) => !known.has(pathKey(p)) && !!known.add(pathKey(p)));
 
 export const SECTION_LABEL: Record<SectionId, string> = {
   home: tr('section.home'),
@@ -65,6 +68,7 @@ interface TabsState {
   toggleTab(id: string, open: () => void): void;
   cycle(dir: 1 | -1): void;
   patchTrack(trackId: string, patch: Partial<Track>): void;
+  /** Then `restored` is set (App.tsx, boot): from there on, the tabs are saved. */
   restore(): Promise<void>;
 }
 
@@ -85,21 +89,29 @@ function placeholder(path: string): Track {
  * or network share delays only its own rows, never the app or the other files.
  */
 async function fillOpened(paths: string[]): Promise<void> {
-  const queue = [...paths];
+  const read = new Map<string, Track>();
+  let next = 0;
+  // shown a few times a second, not once per answer: every time, the whole list is made again
+  const show = () => {
+    const { tabs } = useTabs.getState();
+    const tab = opened(tabs);
+    if (!read.size || !tab?.tracks) return;
+    const filled = tab.tracks.map((t) => (t.pending && t.path && read.get(pathKey(t.path))) || t);
+    read.clear();
+    useTabs.setState({ tabs: tabs.map((x) => (x.id === OPENED_TAB ? { ...tab, tracks: filled } : x)) });
+  };
+  const timer = setInterval(show, 250);
   const worker = async () => {
-    while (queue.length) {
-      const batch = queue.splice(0, 4);
+    while (next < paths.length) {
+      const batch = paths.slice(next, (next += 4));
       const tracks = await window.chud.media.probe(batch).catch(() => null);
-      if (!tracks) continue;
-      const s = useTabs.getState();
-      const tab = opened(s.tabs);
-      if (!tab?.tracks) return;
-      const byPath = new Map(tracks.map((t) => [t.path!.toLowerCase(), t]));
-      const filled = tab.tracks.map((t) => (t.pending && t.path && byPath.get(t.path.toLowerCase())) || t);
-      useTabs.setState({ tabs: s.tabs.map((x) => (x.id === OPENED_TAB ? { ...tab, tracks: filled } : x)) });
+      if (!opened(useTabs.getState().tabs)) next = paths.length; // closed meanwhile
+      for (const t of tracks ?? []) read.set(pathKey(t.path!), t);
     }
   };
   await Promise.all([worker(), worker()]);
+  clearInterval(timer);
+  show();
 }
 
 export const useTabs = create<TabsState>((set, get) => ({
@@ -141,18 +153,20 @@ export const useTabs = create<TabsState>((set, get) => ({
     if (!opened(get().tabs)) set({ tabs: [...get().tabs, { id: OPENED_TAB, kind: 'files', title: OPENED_TITLE, paths: [], tracks: [] }] });
     set({ activeId: OPENED_TAB });
     const tab = opened(get().tabs)!;
-    const fresh = paths.filter((p, i) => !tab.paths.some((k) => samePath(k, p)) && paths.findIndex((q) => samePath(q, p)) === i);
+    const fresh = onlyNew(paths, new Set(tab.paths.map(pathKey)));
     // the rows appear at once; their tags fill in as each file is read
     const next: FilesTab = { ...tab, paths: [...tab.paths, ...fresh], tracks: [...(tab.tracks ?? tab.paths.map(placeholder)), ...fresh.map(placeholder)] };
     set({ tabs: get().tabs.map((t) => (t.id === OPENED_TAB ? next : t)) });
     void fillOpened(fresh);
-    return { first: Math.max(0, next.paths.findIndex((k) => samePath(k, paths[0]!))) };
+    const first = pathKey(paths[0]!);
+    return { first: Math.max(0, next.paths.findIndex((k) => pathKey(k) === first)) };
   },
 
   removeOpened(paths) {
     const tab = opened(get().tabs);
     if (!tab) return;
-    const keep = (p: string) => !paths.some((x) => samePath(x, p));
+    const out = new Set(paths.map(pathKey));
+    const keep = (p: string) => !out.has(pathKey(p));
     const next: FilesTab = { ...tab, paths: tab.paths.filter(keep), tracks: tab.tracks?.filter((t) => !t.path || keep(t.path)) ?? null };
     set({ tabs: get().tabs.map((t) => (t.id === OPENED_TAB ? next : t)) });
   },
@@ -163,7 +177,8 @@ export const useTabs = create<TabsState>((set, get) => ({
     const n = tab.tracks.length;
     const moving = [...new Set(indices)].filter((i) => i >= 0 && i < n).sort((a, b) => a - b);
     if (!moving.length) return [];
-    const rest = [...Array(n).keys()].filter((i) => !moving.includes(i));
+    const picked = new Set(moving);
+    const rest = [...Array(n).keys()].filter((i) => !picked.has(i));
     const at = rest.filter((i) => i < to).length;
     const order = [...rest.slice(0, at), ...moving, ...rest.slice(at)];
     const moved = moving.map((_, k) => at + k);
@@ -229,8 +244,7 @@ export const useTabs = create<TabsState>((set, get) => ({
     const snap = await window.chud.session.load();
     if (snap?.tabs.length) {
       // Earlier versions opened one tab per batch of files: merge them into "Fichiers ouverts".
-      const filesPaths: string[] = [];
-      for (const t of snap.tabs) if (t.kind === 'files') for (const p of t.paths) if (!filesPaths.some((k) => samePath(k, p))) filesPaths.push(p);
+      const filesPaths = onlyNew(snap.tabs.flatMap((t) => (t.kind === 'files' ? t.paths : [])));
       const firstFiles = snap.tabs.findIndex((t) => t.kind === 'files');
       const tabs: Tab[] = snap.tabs.flatMap((t, i): Tab[] =>
         t.kind !== 'files' ? [t] : i === firstFiles ? [{ id: OPENED_TAB, kind: 'files', title: OPENED_TITLE, paths: filesPaths, tracks: filesPaths.map(placeholder) }] : [],
@@ -243,7 +257,6 @@ export const useTabs = create<TabsState>((set, get) => ({
       // Re-read the files in the background, row by row; missing ones come back flagged, never dropped.
       void fillOpened(filesPaths);
     }
-    set({ restored: true });
   },
 }));
 

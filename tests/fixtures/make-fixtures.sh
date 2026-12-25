@@ -41,3 +41,11 @@ mkdir -p video
 src=(-f lavfi -i testsrc=size=320x240:rate=25:duration=12 -f lavfi -i sine=frequency=440:duration=12)
 q "${src[@]}" -c:v libx264 -crf 35 -preset veryfast -c:a aac -b:a 48k -metadata title="Mire H264" "video/Mire H264.mkv"
 q "${src[@]}" -c:v mpeg4 -vtag xvid -q:v 20 -c:a mp3 -b:a 48k -metadata title="Mire XviD" "video/Mire XviD.avi"
+
+# Ogg stations (tests/e2e/radio-ogg.mjs): "songs" of 40 s, played one after the other by a station
+mkdir -p radio
+tone() { local hz=$1 file=$2; shift 2; q -f lavfi -i "sine=frequency=$hz:sample_rate=48000:duration=40" -ac 2 "$@" -f ogg "radio/$file"; }
+tone 440 opus-1.ogg   -c:a libopus -b:a 64k
+tone 880 opus-2.ogg   -c:a libopus -b:a 64k
+tone 440 vorbis-1.ogg -c:a libvorbis -q:a 3
+tone 440 flac-1.oga   -c:a flac

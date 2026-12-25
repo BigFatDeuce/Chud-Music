@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { LyricsQuery, LyricsResult } from '@shared/types';
+import { cleanQuery, creditedArtist } from '@shared/lyrics-query';
 import { kvGet, kvSet } from './db';
 import { log } from './log';
+import { USER_AGENT } from './updater';
 import { tr } from '@shared/i18n';
 
 // Lyrics from LRCLIB (https://lrclib.net): a free, open database of lyrics, many of them
@@ -9,24 +11,7 @@ import { tr } from '@shared/i18n';
 // then a search. Results are cached locally; "not found" is cached for a week, then retried.
 
 const API = 'https://lrclib.net/api';
-const UA = 'Chud Music (https://github.com/BigFatDeuce/Chud-Music)';
 const NOT_FOUND_TTL = 7 * 24 * 3600 * 1000;
-
-/** YouTube titles carry noise: "(Official Video)", "[Lyrics]", "feat. X"; channels end in " - Topic". */
-export function cleanQuery(q: LyricsQuery): LyricsQuery {
-  const title = q.title
-    .replace(/\s*[([](official|lyrics?|audio|video|clip|hd|hq|4k|visuali[sz]er|remaster(ed)?|explicit|paroles|clip officiel)[^)\]]*[)\]]/gi, '')
-    .replace(/\s*[([]?\s*(feat\.?|ft\.?|featuring)\s[^)\]]*[)\]]?/gi, '')
-    .trim();
-  const artist = (q.artist ?? '')
-    .replace(/\s+-\s+Topic$/i, '')
-    .split(/,|&| x | feat\.? | ft\.? /i)[0]!
-    .trim();
-  // "Artist - Title" in the title itself (common on YouTube)
-  const dash = /^(.+?)\s+[-–]\s+(.+)$/.exec(title);
-  if (dash && (!artist || dash[1]!.toLowerCase().includes(artist.toLowerCase()))) return { ...q, artist: dash[1]!.trim(), title: dash[2]!.trim() };
-  return { ...q, title, artist: artist || null };
-}
 
 interface LrclibRecord {
   trackName: string;
@@ -40,7 +25,7 @@ interface LrclibRecord {
 
 async function call<T>(path: string, params: Record<string, string>): Promise<T | null> {
   const url = `${API}/${path}?${new URLSearchParams(params)}`;
-  const res = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(12_000) });
+  const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(12_000) });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`LRCLIB ${res.status}`);
   return (await res.json()) as T;
@@ -62,10 +47,13 @@ export async function getLyrics(raw: LyricsQuery, force = false): Promise<Lyrics
   if (cached && !force && (cached.status !== 'not-found' || Date.now() - cached.at < NOT_FOUND_TTL)) return cached;
   try {
     let found: LrclibRecord | null = null;
-    if (q.artist) {
+    // the artist as credited first ("Simon & Garfunkel" is one), then the first name alone
+    const credited = creditedArtist(raw.artist);
+    for (const artist of new Set(q.artist && credited.startsWith(q.artist) ? [credited, q.artist] : [q.artist])) {
+      if (!artist || found) continue;
       found = await call<LrclibRecord>('get', {
         track_name: q.title,
-        artist_name: q.artist,
+        artist_name: artist,
         ...(q.album ? { album_name: q.album } : {}),
         ...(q.durationSec ? { duration: String(Math.round(q.durationSec)) } : {}),
       });

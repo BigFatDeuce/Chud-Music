@@ -50,7 +50,7 @@ function VSlider({ value, label, onChange, onCommit }: { value: number; label: s
       aria-valuemax={EQ_RANGE_DB}
       aria-valuenow={value}
       aria-valuetext={`${value > 0 ? '+' : ''}${value} dB`}
-      title={`${label} : ${value > 0 ? '+' : ''}${value} dB (double-clic : 0)`}
+      title={tr('eq.sliderHint', { label, value: `${value > 0 ? '+' : ''}${value}` })}
       style={{ ['--pct' as string]: `${pct}%` }}
       onPointerDown={(e) => {
         if (e.button !== 0) return;

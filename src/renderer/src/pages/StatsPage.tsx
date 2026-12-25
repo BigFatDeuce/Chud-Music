@@ -71,7 +71,7 @@ function Columns({ title, values, labels, every = 1 }: { title: string; values: 
   return (
     <section className="stat-block panel">
       <h3>{title}</h3>
-      <div className="stat-cols" role="img" aria-label={`${title} : ${values.map((v, i) => `${labels[i]} ${fmtDuration(v)}`).join(', ')}`}>
+      <div className="stat-cols" role="img" aria-label={`${title}: ${values.map((v, i) => `${labels[i]} ${fmtDuration(v)}`).join(', ')}`}>
         {values.map((v, i) => (
           <div key={i} className="stat-col" onMouseEnter={() => setHover(i)} onMouseLeave={() => setHover(null)}>
             {hover === i && <span className="stat-tip">{labels[i]} · {fmtDuration(v)}</span>}

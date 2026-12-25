@@ -13,6 +13,7 @@ import { createPlaylistWith } from '@/lib/track-actions';
 import { playlistMenu, smartMenu } from '@/pages/PlaylistPage';
 import { showMenu } from './ContextMenu';
 import { LivingCover } from './LivingCover';
+import { NowBars } from './NowBars';
 import { useLayout } from '@/store/layout';
 import { useSettings } from '@/store/settings';
 import { tr } from '@shared/i18n';
@@ -165,7 +166,7 @@ export function Sidebar() {
               >
                 {p.smart ? <Sparkles size={15} /> : <ListMusic size={15} />}
                 <span className="side-item-label">{p.name}</span>
-                {playingTab === tabId ? <span className="eq-bars"><i /><i /><i /></span> : <span className="side-item-count">{p.count}</span>}
+                {playingTab === tabId ? <NowBars /> : <span className="side-item-count">{p.count}</span>}
               </button>
             );
           })}

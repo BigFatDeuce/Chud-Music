@@ -28,6 +28,8 @@ const UNKNOWN_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 20
 const dir = () => cacheDir('covers', SUB);
 
 let found: Map<string, string> | null = null;
+/** The links changed in the database (a file that moved keeps its cover). */
+export const coversMoved = (): void => void (found = null);
 /** The found cover of a track (cover_ref relative to the covers cache), if any. */
 export function foundCoverRef(trackId: string): string | undefined {
   found ??= new Map((sql("SELECT track_id, ref FROM found_covers WHERE kind != 'removed'").all() as { track_id: string; ref: string }[]).map((r) => [r.track_id, r.ref]));
@@ -81,12 +83,28 @@ async function download(url: string): Promise<string | null> {
   const name = `${SUB}/${createHash('sha1').update(url).digest('hex').slice(0, 24)}.jpg`;
   const out = join(cacheDir('covers'), name);
   if (existsSync(out)) return name;
-  const res = await net.fetch(url);
+  const res = await net.fetch(url, { signal: AbortSignal.timeout(20_000) });
   if (!res.ok || !(res.headers.get('content-type') ?? '').startsWith('image/')) return null;
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (!buf.length || buf.length > 8 * 1024 * 1024) return null;
+  const buf = await bodyUpTo(res, 8 * 1024 * 1024);
+  if (!buf?.length) return null;
   writeFileAtomicSync(out, buf);
   return name;
+}
+
+/** The body of an answer; null beyond `max` bytes (never read whole into memory). */
+async function bodyUpTo(res: Response, max: number): Promise<Buffer | null> {
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (const reader = res.body!.getReader(); ; ) {
+    const { value, done } = await reader.read();
+    if (done) return Buffer.concat(parts);
+    size += value.length;
+    if (size > max) {
+      void reader.cancel();
+      return null;
+    }
+    parts.push(value);
+  }
 }
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));

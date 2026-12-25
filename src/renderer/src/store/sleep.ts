@@ -33,7 +33,7 @@ export function onSleepTime(cb: () => void): void {
 /** Milliseconds left before it pauses (null: no time set). */
 export const sleepLeft = (s: Sleep | null): number | null => (s?.kind === 'time' ? Math.max(0, s.at - Date.now()) : null);
 
-setInterval(() => {
+function tick(): void {
   const { sleep } = useSleep.getState();
   const left = sleepLeft(sleep);
   if (left === null) return;
@@ -45,4 +45,10 @@ setInterval(() => {
   useSleep.setState({ sleep: null });
   setTimeout(() => engine.setFade(1), 300); // the volume comes back once nothing sounds any more
   toast({ title: tr('sleep.done') });
-}, 250);
+}
+
+let clock: ReturnType<typeof setInterval> | undefined;
+useSleep.subscribe(({ sleep }) => {
+  clearInterval(clock);
+  clock = sleep?.kind === 'time' ? setInterval(tick, 250) : undefined;
+});

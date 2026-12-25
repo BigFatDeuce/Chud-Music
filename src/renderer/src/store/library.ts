@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { RECENT_PLAYED, type CoverStatus, type LibraryFolder, type ScanStatus, type Track } from '@shared/types';
+import { errorText } from '@/lib/format';
 import { toast } from './toasts';
 import { tr } from '@shared/i18n';
 
@@ -46,7 +47,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   async findCovers() {
     let failed: string | null = null;
     await window.chud.library.findCovers().catch((e: unknown) => {
-      failed = (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+      failed = errorText(e);
     });
     const c = await window.chud.library.coverStatus();
     if (failed && !c.error) c.error = failed;

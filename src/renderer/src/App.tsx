@@ -177,14 +177,22 @@ export function App() {
   );
 }
 
+/** One thing that cannot be read back must not leave the window empty: said in the log, the rest goes on. */
+const attempt = (what: string, p: Promise<void>): Promise<void> =>
+  p.catch((e: unknown) => window.chud.logError(`start: ${what}: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`));
+
 export async function boot(): Promise<void> {
-  await useSettings.getState().load();
+  await attempt('settings', useSettings.getState().load());
   const s = useSettings.getState();
   engine.setVolume(s.volume, s.muted);
   engine.setEq(s.eq);
   if (s.outputDevice !== 'default') void engine.local.setOutput(s.outputDevice);
   // Only quick database reads hold the first paint. The library (which checks that its folders
   // are reachable, possibly on a slow network) loads in the background, once they are done.
-  await Promise.all([useTabs.getState().restore(), usePlaylists.getState().loadList(), usePlayer.getState().restore()]);
-  void useLibrary.getState().load();
+  await Promise.all([
+    attempt('tabs', useTabs.getState().restore()).then(() => useTabs.setState({ restored: true })),
+    attempt('playlists', usePlaylists.getState().loadList()),
+    attempt('player', usePlayer.getState().restore()),
+  ]);
+  void attempt('library', useLibrary.getState().load());
 }

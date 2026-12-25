@@ -1,10 +1,10 @@
 import { motion } from 'motion/react';
 import { Download, Plus, Sparkles, Upload } from 'lucide-react';
 import { fmtTotal } from '@/lib/format';
+import { exportPlaylists, importPlaylists } from '@/lib/playlist-files';
 import { createPlaylistWith } from '@/lib/track-actions';
 import { usePlaylists } from '@/store/playlists';
 import { useTabs } from '@/store/tabs';
-import { toast } from '@/store/toasts';
 import { showMenu } from '@/components/ContextMenu';
 import { PageScroll } from '@/components/PageScroll';
 import { Mosaic, playlistMenu, smartMenu } from './PlaylistPage';
@@ -18,14 +18,6 @@ export function PlaylistsPage() {
     const id = await createPlaylistWith();
     if (id) openPlaylist(id);
   };
-  const importFiles = async () => {
-    try {
-      const n = await window.chud.playlists.importFiles();
-      if (n) toast({ title: tr('pl.imported', { n }) });
-    } catch (e) {
-      toast({ kind: 'error', title: tr('set.importFailed'), body: e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : String(e) });
-    }
-  };
 
   return (
     <PageScroll>
@@ -35,10 +27,10 @@ export function PlaylistsPage() {
           <p className="page-sub">{tr('pls.sub')}</p>
         </div>
         <div className="lib-actions">
-          <button className="btn ghost" onClick={importFiles}>
+          <button className="btn ghost" onClick={() => void importPlaylists()}>
             <Upload size={15} /> {tr('pls.import')}
           </button>
-          <button className="btn ghost" disabled={!list.length} onClick={() => void window.chud.playlists.exportAll().then((f) => f && toast({ title: tr('pls.exported'), body: f }))}>
+          <button className="btn ghost" disabled={!list.length} onClick={() => void exportPlaylists()}>
             <Download size={15} /> {tr('pls.exportAll')}
           </button>
         </div>

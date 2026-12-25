@@ -1,4 +1,5 @@
 import type { ListenTick, Stats, StatsPeriod, TrackStats } from '@shared/types';
+import { tr } from '@shared/i18n';
 import { sql } from './db';
 
 // Listening statistics. Two sources:
@@ -31,7 +32,11 @@ export function getTrackStats(id: string, artist: string | null): TrackStats {
 }
 
 export function getStats(period: StatsPeriod): Stats {
-  const since = period === 'all' ? 0 : Date.now() - (period === '7d' ? 7 : period === '30d' ? 30 : 365) * DAY;
+  // whole calendar days, today included: "7 days" never holds 8 of them
+  const from = new Date();
+  from.setHours(0, 0, 0, 0);
+  from.setDate(from.getDate() - (period === '7d' ? 6 : period === '30d' ? 29 : 364));
+  const since = period === 'all' ? 0 : from.getTime();
   const sinceDay = period === 'all' ? '0000' : dayKey(since);
   const q = <T>(text: string, ...args: (string | number)[]) => sql(text).all(...args) as T[];
   const one = <T>(text: string, ...args: (string | number)[]) => sql(text).get(...args) as T;
@@ -46,11 +51,11 @@ export function getStats(period: StatsPeriod): Stats {
   // streaks over all time (a day counts with at least one minute)
   const listened = new Set(days.filter((d) => d.s >= 60).map((d) => d.day));
   let current = 0;
-  for (let t = Date.now(); listened.has(dayKey(t)) || (current === 0 && dayKey(t) === dayKey(Date.now())); t -= DAY) {
-    if (listened.has(dayKey(t))) current++;
-    else if (dayKey(t) !== dayKey(Date.now())) break;
-    if (current > 3650) break;
-  }
+  // by calendar day (24 h steps skip or repeat one when the clocks change); today may still be empty
+  const day = new Date();
+  day.setHours(12, 0, 0, 0);
+  if (!listened.has(dayKey(day.getTime()))) day.setDate(day.getDate() - 1);
+  for (; listened.has(dayKey(day.getTime())); day.setDate(day.getDate() - 1)) current++;
   let longest = 0;
   let run = 0;
   let prev = 0;
@@ -109,7 +114,7 @@ export function getStats(period: StatsPeriod): Stats {
     discovered,
     topTracksByPlays: topTracksByPlays.map((r) => ({ title: r.title, artist: r.artist, source: r.source, value: r.n })),
     topTracksByTime: topTracksByTime.map((r) => ({ title: r.title, artist: r.artist, source: r.source, value: r.s })),
-    topArtists: topArtists.map((r) => ({ title: r.name, artist: `${r.tracks} titre${r.tracks > 1 ? 's' : ''}`, source: 'local', value: r.s })),
+    topArtists: topArtists.map((r) => ({ title: r.name, artist: tr('n.titles', { n: r.tracks }), source: 'local', value: r.s })),
     topAlbums: topAlbums.map((r) => ({ title: r.name, artist: r.artist, source: 'local', value: r.s })),
     topStations: topStations.map((r) => ({ title: r.name, artist: null, source: 'radio', value: r.s })),
     hours,

@@ -22,6 +22,9 @@ import { nowPlayingMenu } from '@/lib/track-actions';
 import { SleepButton } from './SleepButton';
 import { useLyricsKind } from '@/store/nowLyrics';
 import { SPEEDS, fmtRate, useRate } from '@/store/rate';
+import { codecLabel } from './TrackList';
+import { ArtistAlbum } from './YtMeta';
+import { tr } from '@shared/i18n';
 
 /** Where the YouTube player sits when docked: its box is reported, the player is laid over it. */
 function YtSlot() {
@@ -49,14 +52,7 @@ function YtSlot() {
   }, []);
   return <div ref={ref} className="np-yt-slot" aria-hidden />;
 }
-import { codecLabel } from './TrackList';
-import { ArtistAlbum } from './YtMeta';
-import { tr } from '@shared/i18n';
 
-/**
- * Polls the audio clock 4×/s while playing. Re-rendering every frame would cost CPU and
- * memory for nothing: at 4 Hz the seek bar still moves smoothly (sub-pixel steps).
- */
 /**
  * The seek bar of a station: the last 30 minutes kept in memory, from the oldest moment to live.
  * Left: how far behind live; right: back to live.
@@ -128,7 +124,11 @@ function RecordButton() {
   );
 }
 
-function usePlaybackClock(active: boolean) {
+/**
+ * Polls the audio clock 4×/s while playing. Re-rendering every frame would cost CPU and
+ * memory for nothing: at 4 Hz the seek bar still moves smoothly (sub-pixel steps).
+ */
+function usePlaybackClock(active: boolean, startsAt: number | null) {
   const [t, setT] = useState({ pos: 0, buf: 0 });
   useEffect(() => {
     const tick = () => setT({ pos: engine.currentTime, buf: engine.bufferedEnd });
@@ -140,6 +140,10 @@ function usePlaybackClock(active: boolean) {
       off();
     };
   }, [active]);
+  // another track is on its way (being found, converted): the engine's clock is still the last one's
+  useEffect(() => {
+    if (startsAt !== null) setT({ pos: startsAt, buf: 0 });
+  }, [startsAt]);
   return t;
 }
 
@@ -171,8 +175,51 @@ function SpeedButton({ disabled }: { disabled: boolean }) {
   );
 }
 
+/** The seek bar and its times. Apart from the rest of the bar: the clock draws it again 4×/s. */
+function SeekRow() {
+  const current = usePlayer((s) => s.current);
+  const status = usePlayer((s) => s.status);
+  const duration = usePlayer((s) => s.duration);
+  const resumeAt = usePlayer((s) => s.resumeAt);
+  const seek = usePlayer((s) => s.seek);
+  const clock = usePlaybackClock(status === 'playing', usePlayer((s) => s.startsAt));
+  const [preview, setPreview] = useState<number | null>(null);
+  const [showRemaining, setShowRemaining] = useState(true);
+  const dur = duration || current?.durationSec || 0;
+  const pos = preview !== null ? preview * dur : status === 'idle' && resumeAt ? resumeAt : clock.pos;
+
+  return (
+    <div className="seek-row" data-playing={status === 'playing' || undefined}>
+      <SpeedButton disabled={!current || current.source === 'radio'} />
+      {current?.source === 'radio' && status !== 'idle' ? (
+        <RadioSeek pos={clock.pos} />
+      ) : (
+        <>
+          <span className="time lcd">{fmtTime(current ? pos : null)}</span>
+          <Slider
+            label={tr('player.position')}
+            value={dur ? Math.min(1, pos / dur) : 0}
+            buffered={dur ? Math.min(1, clock.buf / dur) : 0}
+            onChange={setPreview}
+            onCommit={(v) => {
+              seek(v * dur);
+              setPreview(null);
+            }}
+            step={dur ? 5 / dur : 0.05}
+            disabled={!current || !dur}
+            valueText={tr('player.posOf', { pos: fmtTime(pos), dur: fmtTime(dur) })}
+          />
+          <span className="time lcd right" title={tr('player.toggleRemaining')} onClick={() => setShowRemaining(!showRemaining)}>
+            {current ? (showRemaining ? `-${fmtTime(Math.max(0, dur - pos))}` : fmtTime(dur)) : '–:––'}
+          </span>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function PlayerBar() {
-  const { current, status, duration, ctx, transcoded, resumeAt, upNext, toggle, next, prev, seek, toggleShuffle, cycleRepeat } = usePlayer();
+  const { current, status, ctx, transcoded, upNext, toggle, next, prev, toggleShuffle, cycleRepeat } = usePlayer();
   const queue = useQueuePanel();
   const ytDocked = useYtDocked();
   // panels above the bar (queue, equaliser, toasts) follow its real height
@@ -194,13 +241,8 @@ export function PlayerBar() {
   const toggleTab = useTabs((s) => s.toggleTab);
   const activeId = useTabs((s) => s.activeId);
   const lyricsKind = useLyricsKind();
-  const clock = usePlaybackClock(status === 'playing');
   const repeatLabel = repeat === 'one' ? tr('player.repeatOne') : repeat === 'all' ? tr('player.repeatAll') : tr('player.repeatOff');
-  const [preview, setPreview] = useState<number | null>(null);
-  const [showRemaining, setShowRemaining] = useState(true);
 
-  const dur = duration || current?.durationSec || 0;
-  const pos = preview !== null ? preview * dur : status === 'idle' && resumeAt ? resumeAt : clock.pos;
   const VolIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
   const hasCtx = !!ctx || !!current || upNext.length > 0;
   // while a track loads, the button gives it up (as the taskbar's button shows)
@@ -257,7 +299,7 @@ export function PlayerBar() {
                 {current.source === 'local' && current.codec && <span className="badge">{codecLabel(current)}</span>}
                 {transcoded && <span className="badge accent" title={tr('player.ffmpeg')}>FFmpeg</span>}
                 {current.source === 'local' && lyricsKind && (
-                  <button key={`${current.id}-${lyricsKind}`} className={`np-lyrics-btn ${lyricsKind}`} onClick={() => toggleTab(sectionId('lyrics'), () => openSection('lyrics'))} title={tr('player.openLyrics')}>
+                  <button key={`${current.id}-${lyricsKind}`} className={`np-lyrics-btn ${lyricsKind}`} data-playing={status === 'playing' || undefined} onClick={() => toggleTab(sectionId('lyrics'), () => openSection('lyrics'))} title={tr('player.openLyrics')}>
                     <MicVocal size={11} />
                     {lyricsKind === 'synced' ? tr('player.lyricsSynced') : tr('player.lyricsPlain')}
                   </button>
@@ -316,28 +358,7 @@ export function PlayerBar() {
           </button>
           <RecordButton />
         </div>
-        <div className="seek-row" data-playing={status === 'playing' || undefined}>
-          <SpeedButton disabled={!current || current.source === 'radio'} />
-          {current?.source === 'radio' && status !== 'idle' ? <RadioSeek pos={clock.pos} /> : (<>
-          <span className="time lcd">{fmtTime(current ? pos : null)}</span>
-          <Slider
-            label={tr('player.position')}
-            value={dur ? Math.min(1, pos / dur) : 0}
-            buffered={dur ? Math.min(1, clock.buf / dur) : 0}
-            onChange={setPreview}
-            onCommit={(v) => {
-              seek(v * dur);
-              setPreview(null);
-            }}
-            step={dur ? 5 / dur : 0.05}
-            disabled={!current || !dur}
-            valueText={tr('player.posOf', { pos: fmtTime(pos), dur: fmtTime(dur) })}
-          />
-          <span className="time lcd right" title={tr('player.toggleRemaining')} onClick={() => setShowRemaining(!showRemaining)}>
-            {current ? (showRemaining ? `-${fmtTime(Math.max(0, dur - pos))}` : fmtTime(dur)) : '–:––'}
-          </span>
-          </>)}
-        </div>
+        <SeekRow />
       </div>
 
       <div className="player-right">

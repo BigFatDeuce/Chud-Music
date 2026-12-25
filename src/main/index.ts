@@ -1,16 +1,16 @@
 import os from 'node:os';
-import { app, BrowserWindow, dialog, ipcMain, screen, shell } from 'electron';
-import { join } from 'node:path';
+import { app, BrowserWindow, dialog, ipcMain as electronIpc, screen, session, shell } from 'electron';
+import { basename, join } from 'node:path';
 import { AUDIO_EXTENSIONS } from '@shared/audio-formats';
 import { DEFAULT_SETTINGS, RECENT_PLAYED, type ListenTick, type StatsPeriod, type LyricsQuery, type RadioStation, type AppInfo, type SavedPlayer, type SessionSnapshot, type Settings, type Track, type WantedTrack } from '@shared/types';
 import type { MusicLink } from '@shared/links';
-import { closeDatabase, getDb, kvGet, kvSet, openDatabase, tx, sql } from './db';
+import { backupDone, closeDatabase, kvGet, kvSet, openDatabase, tx, sql, weeklyBackup, type Recovery } from './db';
 import * as library from './library';
 import * as playlists from './playlists';
 import { ensureTrackRow } from './tracks';
 import { audioPathsFromArgv, expandPaths, LaunchQueue } from './launch-files';
 import { probe, resolvePlayable } from './media';
-import { cacheDir, userDataDir } from './paths';
+import { cacheDir, userDataDir, systemCountry } from './paths';
 import { handleProtocol, registerSchemePrivileges, setRadioTitleListener } from './protocol';
 import * as youtube from './youtube';
 import { initYouTubeSession, setYtQuality, ytBlocked, ytGuest } from './yt-player';
@@ -27,11 +27,12 @@ import * as radio from './radio';
 import * as radioShift from './radio-shift';
 import * as covers from './covers';
 import { loudness, sampleRate } from './loudness';
+import { stopFfmpeg } from './ffmpeg';
 import { reach } from './netpath';
 import { loadPlayer, playerRest, playerTracks } from './player-snapshot';
 import { getStats, getTrackStats, recordListening } from './stats';
-import { session } from 'electron';
-import { getLang, resolveLang, setLang, tr } from '@shared/i18n';
+
+import { getLang, locale, resolveLang, setLang, tr } from '@shared/i18n';
 
 // A modest PC (few cores or little memory) starts with lighter effects; the user's own choice,
 // once made in Settings, always wins. CHUD_LOW_END=1/0 forces it (tests).
@@ -39,8 +40,7 @@ const lowEnd = process.env.CHUD_LOW_END ? process.env.CHUD_LOW_END === '1' : os.
 const currentSettings = (): Settings => ({ ...DEFAULT_SETTINGS, ...(lowEnd ? { effects: 'reduced' as const } : {}), ...(kvGet<Partial<Settings>>('settings') ?? {}) });
 
 /** The interface language: the setting, else the system's (CHUD_LANG: tests and checks). */
-function applyLanguage(): void {
-  const pref = currentSettings().language;
+function applyLanguage(pref = currentSettings().language): void {
   const system = process.env.CHUD_LANG ? [process.env.CHUD_LANG] : app.getPreferredSystemLanguages();
   setLang(resolveLang(pref, system));
 }
@@ -66,11 +66,14 @@ if (QUIET) {
 if (process.platform === 'linux') app.commandLine.appendSwitch('password-store', 'basic');
 // HTML-in-canvas (drawElementImage) for the Canvas UI effects; without it they fall back to plain HTML.
 app.commandLine.appendSwitch('enable-blink-features', 'CanvasDrawElement');
+// Chromium lists the video encoders of the graphics card at every start (2 s of processor time on
+// Windows). Nothing here ever encodes video.
+app.commandLine.appendSwitch('disable-accelerated-video-encode');
 
 // One instance only: a second launch (e.g. double-clicking another file in Explorer)
 // forwards its files to the running window instead of opening a new player.
 if (!app.requestSingleInstanceLock()) {
-  app.quit();
+  app.exit(0); // at once: quit() would first finish starting Chromium
 } else {
   start();
 }
@@ -100,10 +103,12 @@ function start(): void {
     e.preventDefault();
     flushed = true;
     covers.cancelFind();
-    void radioShift.shutdown().finally(() => app.quit());
+    const copied = Promise.race([backupDone(), new Promise((r) => setTimeout(r, 5000))]);
+    void Promise.allSettled([radioShift.shutdown(), copied]).then(() => app.quit());
   });
   app.on('will-quit', () => {
     unregisterMediaKeys();
+    stopFfmpeg();
     playlists.shutdownPlaylists();
     library.shutdownLibrary();
     closeDatabase();
@@ -112,10 +117,12 @@ function start(): void {
   app.whenReady().then(() => {
     log('info', 'main', `ready after ${Math.round(process.uptime() * 1000)} ms`);
     if (app.isPackaged) integrateDesktop();
-    openDatabase();
+    applyLanguage('system'); // until the settings can be read
+    const recovery = openDatabase();
     applyLanguage();
     // the interface asks for it synchronously, before any of its code runs
-    ipcMain.on('i18n:lang', (e) => (e.returnValue = getLang()));
+    electronIpc.on('i18n:lang', (e) => (e.returnValue = getLang()));
+    electronIpc.on('app:country', (e) => (e.returnValue = systemCountry()));
     handleProtocol();
     // never to a window being closed (sending to a destroyed page throws)
     const broadcast = (channel: string, payload?: unknown) => {
@@ -129,9 +136,14 @@ function start(): void {
     playlists.initPlaylists((id) => broadcast('playlists:changed', id));
     registerIpc(launch, () => win);
     setRadioTitleListener((e) => broadcast('radio:title', e));
-    // device labels for the audio output list (no microphone or camera is ever opened)
+    radioShift.onRecordFailed((path, error) => broadcast('radio:record-failed', { path, error }));
+    // device labels for the audio output list (no microphone or camera is ever opened); of what a
+    // page can ask for, only the full screen (visualiser, clip) is used
     session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'media' || permission === 'speaker-selection');
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, answer) => answer(permission === 'fullscreen'));
     win = createWindow();
+    if (recovery) tellRecovery(win, recovery);
+    setTimeout(() => void weeklyBackup(), Number(process.env.CHUD_BACKUP_MS) || 180_000).unref();
     const settings = currentSettings();
     initAdblock(initYouTubeSession(win), settings.adblock, (s) => broadcast('adblock:status', s));
     initUpdater((s) => broadcast('updates:status', s), settings.autoUpdateCheck);
@@ -139,7 +151,20 @@ function start(): void {
       launch.detach();
       win = null;
     });
+  }).catch((e: unknown) => {
+    // Said, then over: without a window nobody would know, and this process would stay there and
+    // keep the next launches from starting (one instance only).
+    log('error', 'main', `cannot start: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    if (!QUIET) dialog.showErrorBox('Chud Music', tr('main.cannotStart', { error: e instanceof Error ? e.message : String(e), dir: userDataDir() }));
+    app.exit(1);
   });
+}
+
+/** The database was damaged: what the app goes on with, and where the damaged one is. */
+function tellRecovery(win: BrowserWindow, r: Recovery): void {
+  if (QUIET) return; // tests read it in the log
+  const message = r.backup ? tr('main.dbFromCopy', { date: r.backup.toLocaleDateString(locale(), { dateStyle: 'long' }) }) : tr('main.dbEmpty');
+  win.once('show', () => void dialog.showMessageBox(win, { type: 'warning', title: 'Chud Music', message, detail: tr('main.dbKept', { path: r.damaged }) }));
 }
 
 interface WindowState { width: number; height: number; x?: number; y?: number; maximized?: boolean }
@@ -188,14 +213,23 @@ function createWindow(): BrowserWindow {
     win.showInactive();
   });
 
+  // Its place and size, for the next start: once it has stopped moving ("resized" and "moved",
+  // which say so, do not exist on Linux). Never the mini player's, nor a full screen's.
+  let moving: ReturnType<typeof setTimeout> | undefined;
   const persist = () => {
-    if (win.isDestroyed()) return;
+    clearTimeout(moving);
+    if (win.isDestroyed() || mini || win.isMinimized() || win.isFullScreen()) return;
     const maximized = win.isMaximized();
     const b = maximized ? (kvGet<WindowState>('window') ?? win.getNormalBounds()) : win.getBounds();
     kvSet('window', { width: b.width, height: b.height, x: b.x, y: b.y, maximized });
   };
-  win.on('resized', persist);
-  win.on('moved', persist);
+  const persistSoon = () => {
+    clearTimeout(moving);
+    moving = setTimeout(persist, 400);
+  };
+  win.on('resize', persistSoon);
+  win.on('move', persistSoon);
+  win.on('close', persist);
   win.on('maximize', () => { persist(); win.webContents.send('window:maximized', true); });
   win.on('unmaximize', () => { persist(); win.webContents.send('window:maximized', false); });
 
@@ -226,6 +260,7 @@ function createWindow(): BrowserWindow {
       void dialog.showMessageBox(win, { type: 'error', title: 'Chud Music', message: tr('main.crashLoop'), detail: tr('main.crashDetail', { dir: logsDir() }) });
       return;
     }
+    leaveMini(win); // the interface comes back in its normal size
     load(win, true);
   });
   app.on('child-process-gone', (_e, d) => d.reason !== 'clean-exit' && log('warn', 'main', `${d.type} process gone: ${d.reason}`));
@@ -240,7 +275,35 @@ function load(win: BrowserWindow, recovered: boolean): void {
   else void win.loadFile(join(__dirname, '../renderer/index.html'), query ? { query } : undefined);
 }
 
+// Mini player: a small window (cover + controls). The normal bounds are kept to come back.
+let mini: { normal: Electron.Rectangle; maximized: boolean } | null = null;
+
+function leaveMini(w: BrowserWindow): void {
+  if (!mini) return;
+  const { normal, maximized } = mini;
+  w.setAlwaysOnTop(false);
+  w.setMinimumSize(480, 560);
+  w.setBounds(normal);
+  mini = null;
+  if (maximized) w.maximize();
+}
+
 function registerIpc(launch: LaunchQueue, getWin: () => BrowserWindow | null): void {
+  // Every call must come from the interface itself: nothing loaded in the YouTube player (another
+  // page, in its own process) is listened to, whatever it manages to send.
+  const ours = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => {
+    const page = getWin()?.webContents;
+    return !!page && e.sender === page && !e.senderFrame?.parent;
+  };
+  const ipcMain = {
+    on: (channel: string, fn: (e: Electron.IpcMainEvent, ...args: any[]) => void) => // eslint-disable-line @typescript-eslint/no-explicit-any
+      void electronIpc.on(channel, (e, ...args) => ours(e) && fn(e, ...args)),
+    handle: (channel: string, fn: (e: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown) => // eslint-disable-line @typescript-eslint/no-explicit-any
+      electronIpc.handle(channel, (e, ...args) => {
+        if (!ours(e)) throw new Error('not allowed');
+        return fn(e, ...args);
+      }),
+  };
   ipcMain.on('log:error', (_e, message: string) => log('error', 'renderer', String(message).slice(0, 4000)));
   let keysTaken = false;
   ipcMain.on('player:state', (_e, s: ThumbarState) => {
@@ -280,25 +343,16 @@ function registerIpc(launch: LaunchQueue, getWin: () => BrowserWindow | null): v
   ipcMain.handle('player:yt-quality', (_e, cap: unknown) => setYtQuality(cap === 'large' ? 'large' : null));
   ipcMain.on('log:open-folder', () => void shell.openPath(logsDir()));
   ipcMain.on('window:minimize', () => getWin()?.minimize());
-  // Mini player: a small window (cover + controls). The normal bounds are kept to come back.
-  let normal: Electron.Rectangle | null = null;
-  let wasMaximized = false;
   ipcMain.handle('window:mini', (_e, on: boolean) => {
     const w = getWin();
-    if (!w) return;
-    if (on) {
-      wasMaximized = w.isMaximized();
-      if (wasMaximized) w.unmaximize();
-      normal = w.getBounds();
-      w.setMinimumSize(280, 400);
-      const b = w.getBounds();
-      w.setBounds({ x: b.x + b.width - 320, y: b.y, width: 320, height: 470 });
-    } else {
-      w.setAlwaysOnTop(false);
-      w.setMinimumSize(480, 560);
-      if (normal) w.setBounds(normal);
-      if (wasMaximized) w.maximize();
-    }
+    if (!w || on === !!mini) return;
+    if (!on) return leaveMini(w);
+    const maximized = w.isMaximized();
+    mini = { normal: w.getNormalBounds(), maximized };
+    if (maximized) w.unmaximize();
+    w.setMinimumSize(280, 400);
+    const b = w.getBounds();
+    w.setBounds({ x: b.x + b.width - 320, y: b.y, width: 320, height: 470 });
   });
   ipcMain.handle('window:on-top', (_e, on: boolean) => getWin()?.setAlwaysOnTop(on, 'floating'));
   ipcMain.on('window:toggle-maximize', () => {
@@ -347,7 +401,11 @@ function registerIpc(launch: LaunchQueue, getWin: () => BrowserWindow | null): v
     kvSet('settings', { ...(kvGet<Partial<Settings>>('settings') ?? {}), ...patch });
     if (patch.adblock !== undefined) setAdblockEnabled(patch.adblock);
     if (patch.autoUpdateCheck !== undefined) setAutoCheck(patch.autoUpdateCheck);
-    if (patch.language !== undefined) applyLanguage();
+    if (patch.language !== undefined) {
+      applyLanguage();
+      const w = getWin();
+      if (w) updateThumbar(w); // its tooltips
+    }
   });
   // a new language: the interface reloads (its texts are read once); playback is restored, paused
   ipcMain.on('window:reload', (e) => e.sender.reload());
@@ -451,7 +509,7 @@ function registerIpc(launch: LaunchQueue, getWin: () => BrowserWindow | null): v
   ipcMain.handle('playlists:local-swaps', (_e, id: number) => playlists.localSwaps(id));
   ipcMain.handle('playlists:apply-swaps', (_e, id: number, swaps: { entryId: number; trackId: string }[]) => playlists.applySwaps(id, Array.isArray(swaps) ? swaps : []));
   ipcMain.handle('playlists:export-one', async (_e, id: number) => {
-    const p = playlists.list().find((x) => x.id === id);
+    const p = playlists.summary(id);
     if (!p) return null;
     const w = getWin();
     const opts: Electron.SaveDialogOptions = {
@@ -461,8 +519,8 @@ function registerIpc(launch: LaunchQueue, getWin: () => BrowserWindow | null): v
     };
     const r = w ? await dialog.showSaveDialog(w, opts) : await dialog.showSaveDialog(opts);
     if (r.canceled || !r.filePath) return null;
-    if (/\.json$/i.test(r.filePath)) playlists.exportJson([id], r.filePath);
-    else playlists.exportM3u(id, r.filePath);
+    if (/\.json$/i.test(r.filePath)) await playlists.exportJson([id], r.filePath);
+    else await playlists.exportM3u(id, r.filePath);
     return r.filePath;
   });
   ipcMain.handle('playlists:export-all', async () => {
@@ -474,7 +532,7 @@ function registerIpc(launch: LaunchQueue, getWin: () => BrowserWindow | null): v
     };
     const r = w ? await dialog.showSaveDialog(w, opts) : await dialog.showSaveDialog(opts);
     if (r.canceled || !r.filePath) return null;
-    playlists.exportJson(playlists.list().map((p) => p.id), r.filePath);
+    await playlists.exportJson(playlists.list().map((p) => p.id), r.filePath);
     return r.filePath;
   });
   ipcMain.handle('playlists:import', async () => {
@@ -486,7 +544,15 @@ function registerIpc(launch: LaunchQueue, getWin: () => BrowserWindow | null): v
     };
     const r = w ? await dialog.showOpenDialog(w, opts) : await dialog.showOpenDialog(opts);
     let n = 0;
-    for (const file of r.canceled ? [] : r.filePaths) n += await playlists.importFile(file);
+    const failed: string[] = []; // one file that cannot be read does not keep the others out
+    for (const file of r.canceled ? [] : r.filePaths) {
+      try {
+        n += await playlists.importFile(file);
+      } catch (e) {
+        failed.push(`${basename(file)}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (failed.length) throw new Error(failed.join('\n'));
     return n;
   });
 

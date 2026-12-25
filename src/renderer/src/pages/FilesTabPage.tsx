@@ -50,7 +50,7 @@ export function FilesTabPage({ tab }: { tab: Extract<Tab, { kind: 'files' }> }) 
                 {missing > 0 && <span className="badge warn">{tr('n.unavailable', { n: missing })}</span>}
                 {loading > 0 && (
                   <span className="badge accent loading-badge">
-                    <LoaderCircle size={11} className="spin" /> {loading > 1 ? `${loading} fichiers en chargement` : '1 fichier en chargement'}
+                    <LoaderCircle size={11} className="spin" /> {tr('files.loading', { n: loading })}
                   </span>
                 )}
               </>
@@ -91,7 +91,7 @@ export function FilesTabPage({ tab }: { tab: Extract<Tab, { kind: 'files' }> }) 
         />
       )}
       <p style={{ color: 'var(--text-2)', fontSize: 12.5, marginTop: 24 }}>
-        Les fichiers que vous ouvrez depuis l’Explorateur s’ajoutent ici. Ce n’est pas une playlist : retirer un fichier ou fermer l’onglet ne supprime rien. Pour changer l’ordre : glisser un morceau, Alt+↑ / Alt+↓, ou clic droit › Monter / Descendre.
+        {tr('files.note')}
       </p>
     </PageScroll>
   );

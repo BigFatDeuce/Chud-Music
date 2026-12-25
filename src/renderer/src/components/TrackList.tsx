@@ -10,6 +10,7 @@ import { usePlayer } from '@/store/player';
 import { usePlaylists } from '@/store/playlists';
 import { showMenu } from './ContextMenu';
 import { CoverArt } from './CoverArt';
+import { NowBars } from './NowBars';
 import { usePageScroll } from './PageScroll';
 import { locale, tr } from '@shared/i18n';
 
@@ -93,7 +94,6 @@ export function TrackList({ tabId, label, tracks, columns: allColumns, sort, onS
   const [focus, setFocus] = useState<number | null>(null);
   const [dropAt, setDropAt] = useState<number | null>(null);
   const currentKey = usePlayer((s) => (s.ctx?.tabId === tabId && !s.fromQueue && s.current ? (s.current.entryId ?? s.current.id) : undefined));
-  const status = usePlayer((s) => s.status);
   const playFrom = usePlayer((s) => s.playFrom);
 
   // rows being dragged inside this list (reorderable lists that are not playlists)
@@ -349,7 +349,7 @@ export function TrackList({ tabId, label, tracks, columns: allColumns, sort, onS
                 <div key={c} className={`tl-cell tl-${c}`} role="gridcell">
                   {c === 'num' &&
                     (isCurrent ? (
-                      <span className={`eq-bars${status !== 'playing' ? ' paused' : ''}`}><i /><i /><i /></span>
+                      <NowBars />
                     ) : (
                       <>
                         {reorderable && <GripVertical size={13} className="tl-grip" />}

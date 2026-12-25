@@ -474,7 +474,9 @@ export function createGlitch(
     if (!reducedMotion) advanceTimeline(delta);
     else envelope = 0;
     if (envelope > 0 || wasActive || contentDirty) render();
-    if (reducedMotion && !contentDirty) {
+    // at intensity 0 there is nothing to come: no empty frames meanwhile
+    // (setOptions, burst and new content start it again)
+    if ((reducedMotion || config.intensity <= 0) && !contentDirty) {
       running = false;
       return;
     }

@@ -49,7 +49,7 @@ export function LivingCover() {
 
   const idle = (
     <div className="living-cover-idle">
-      <span className="lcd">— PRÊT —</span>
+      <span className="lcd">— {tr('cover.ready')} —</span>
       <span className="lcd" style={{ fontSize: 15, opacity: 0.6 }}>{tr('cover.insertTape')}</span>
     </div>
   );

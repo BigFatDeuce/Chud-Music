@@ -105,16 +105,17 @@ const METER_JS = `(() => {
     track = t;
     return true;
   };
-  setInterval(() => {
+  // true while there is something to measure
+  const step = () => {
     const v = document.querySelector('video');
     if (!v || v.paused || v.readyState < 2) {
       if (quiet++ === 0) parent.postMessage({ chudLevels: out.map(() => 0) }, '*');
-      return;
+      return false;
     }
     quiet = 0;
     try {
-      if ((!track || track.readyState === 'ended') && !hook(v)) return;
-    } catch { return; }
+      if ((!track || track.readyState === 'ended') && !hook(v)) return true;
+    } catch { return true; }
     if (ctx.state === 'suspended') ctx.resume();
     an.getByteFrequencyData(bins);
     const nyquist = ctx.sampleRate / 2, n = an.frequencyBinCount;
@@ -127,7 +128,16 @@ const METER_JS = `(() => {
       out[i] = m;
     }
     parent.postMessage({ chudLevels: out.slice() }, '*');
-  }, 33);
+    return true;
+  };
+  // at rest it only looks now and then; the player starting again wakes it up at once
+  let timer = 0;
+  const loop = () => {
+    clearTimeout(timer);
+    timer = setTimeout(loop, step() ? 33 : 1000);
+  };
+  document.addEventListener('playing', loop, true);
+  loop();
   return 'installed';
 })()`;
 
@@ -204,7 +214,7 @@ export async function ytBlocked(): Promise<'signin' | 'error' | null> {
   return v === 'signin' || v === 'error' ? v : null;
 }
 
-export const ytSchemePrivilege ={ scheme: YT_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } };
+export const ytSchemePrivilege = { scheme: YT_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } };
 
 let guest: WebContents | null = null;
 export const ytGuest = () => (guest && !guest.isDestroyed() ? guest : null);
@@ -220,8 +230,11 @@ export function initYouTubeSession(win: BrowserWindow): Electron.Session {
     d.requestHeaders.Referer = APP_REFERER;
     cb({ requestHeaders: d.requestHeaders });
   });
-  // No camera, microphone, notifications… for anything loaded in the player.
+  // No camera, microphone, notifications… for anything loaded in the player. The check comes
+  // before the request (allowed there, a page is never asked about): only what choosing the audio
+  // output needs passes it (setSinkId, see player:yt-sink in index.ts).
   ses.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
+  ses.setPermissionCheckHandler((_wc, permission) => permission === 'media' || permission === 'speaker-selection');
 
   // Only our player page may be attached as a <webview>, always on the YouTube partition,
   // sandboxed, with our guest preload.

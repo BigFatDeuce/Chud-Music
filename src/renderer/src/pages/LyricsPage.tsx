@@ -45,11 +45,8 @@ export function LyricsPage() {
   // follow the music: the line being sung is lit and kept in the middle
   useEffect(() => {
     if (!lines.length) return;
-    let raf = 0;
     let last = -2;
     const tick = () => {
-      raf = requestAnimationFrame(tick);
-      if (document.hidden) return;
       const t = engine.currentTime + 0.15;
       const i = lineAt(lines, t);
       if (i !== last) {
@@ -59,8 +56,9 @@ export function LyricsPage() {
         el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
       }
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    tick();
+    const id = setInterval(tick, 80);
+    return () => clearInterval(id);
   }, [lines]);
 
   if (!current) {
@@ -155,8 +153,7 @@ export function LyricsPage() {
 
       {matched && (result?.status === 'synced' || result?.status === 'plain') && (
         <p className="lyrics-credit">
-          Paroles : {matched.artist} — {matched.title}
-          {matched.album ? ` (${matched.album})` : ''}, base communautaire LRCLIB.
+          {tr('lyrics.credit', { song: `${matched.artist} — ${matched.title}${matched.album ? ` (${matched.album})` : ''}` })}
         </p>
       )}
     </PageScroll>

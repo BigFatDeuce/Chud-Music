@@ -147,6 +147,13 @@ try {
   await sleep(2500);
   await waitScanIdle(win);
   t.check('new file detected by the watcher', (await api(() => window.chud.library.tracks())).length === 7);
+  // (what is known of it goes with it: loudness measured, time listened)
+  const known = await api(async () => {
+    const x = (await window.chud.library.tracks()).find((y) => y.title === 'Verre Bleu');
+    window.chud.stats.listen({ key: x.id, source: 'local', title: x.title, artist: x.artist, album: x.album, seconds: 42 });
+    await window.chud.media.loudness(x.path);
+    return { id: x.id, artist: x.artist };
+  });
   mkdirSync(join(lib, 'Rangé'));
   renameSync(join(lib, 'Albums', 'Verre Bleu (ALAC).m4a'), join(lib, 'Rangé', 'Verre Bleu.m4a'));
   await sleep(2500);
@@ -154,6 +161,11 @@ try {
   const pl = await api(() => window.chud.playlists.list().then((l) => window.chud.playlists.get(l.find((p) => p.name === 'Soirée électro').id)));
   const vb = pl.tracks.find((x) => x.title === 'Verre Bleu');
   t.check('moved file: playlist follows it to its new path', vb && vb.available && vb.path.includes('Rangé'), vb?.path);
+  const listened = await api(([id, artist]) => window.chud.stats.track(id, artist), [vb.id, known.artist]);
+  const db = new DatabaseSync(join(profile, 'chud.db'), { readOnly: true });
+  const measured = (id) => db.prepare('SELECT count(*) AS n FROM loudness WHERE track_id = ?').get(id).n;
+  t.check('…with its listening time and its measured loudness', vb.id !== known.id && listened.seconds >= 42 && measured(vb.id) === 1 && measured(known.id) === 0, JSON.stringify(listened));
+  db.close();
   unlinkSync(join(lib, 'Albums', 'Fractale (copie).flac'));
   await sleep(2500);
   await waitScanIdle(win);

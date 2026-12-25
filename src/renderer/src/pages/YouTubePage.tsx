@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { motion } from 'motion/react';
 import { ArrowLeft, CircleAlert, Disc3, Eye, EyeOff, LayoutGrid, Link2, List, ListMusic, ListPlus, LoaderCircle, Music2, Play, Radio, Save, Search, SearchX, UserRound, X } from 'lucide-react';
 import type { Track, YtAlbumItem, YtArtistItem, YtSearchType } from '@shared/types';
-import { useYouTube, startMix } from '@/store/youtube';
+import { resumeLink, startMix, useYouTube } from '@/store/youtube';
 import { artistKey, hiddenMatcher } from '@shared/hidden-artists';
 import { parseMusicLink } from '@shared/links';
 import { createPlaylistWith } from '@/lib/track-actions';
@@ -39,10 +39,14 @@ function SearchBox() {
   useEffect(() => {
     const q = query.trim();
     if (!open || q.length < 2 || parseMusicLink(q)) return setSuggestions([]);
+    let live = true;
     const id = setTimeout(() => {
-      window.chud.youtube.suggest(q).then((s) => setSuggestions(s), () => setSuggestions([]));
+      window.chud.youtube.suggest(q).then((s) => live && setSuggestions(s), () => live && setSuggestions([]));
     }, 220);
-    return () => clearTimeout(id);
+    return () => {
+      live = false; // late: something else is typed by now
+      clearTimeout(id);
+    };
   }, [query, open]);
 
   const run = (q: string) => {
@@ -405,7 +409,13 @@ function LinkView({ id }: { id: string }) {
             </span>
             {duration > 0 && <span>· {fmtTotal(duration)}</span>}
           </div>
-          {pending > 0 && (
+          {pending > 0 && entry.stopped && (
+            <p className="yt-link-note link-stopped" role="alert">
+              <CircleAlert size={15} /> <span>{tr('link.stopped', { error: entry.stopped })}</span>
+              <button className="btn ghost small" onClick={() => resumeLink(id)}>{tr('common.retry')}</button>
+            </p>
+          )}
+          {pending > 0 && !entry.stopped && (
             <div className="link-progress" role="progressbar" aria-valuemin={0} aria-valuemax={total} aria-valuenow={done} aria-label={tr('link.matching')}>
               <span style={{ width: `${(100 * done) / total}%` }} />
               <em>{tr('link.matchingN', { n: done, total })}</em>
@@ -418,7 +428,7 @@ function LinkView({ id }: { id: string }) {
             <button
               className="btn ghost"
               style={{ alignSelf: 'center' }}
-              disabled={!found.length || pending > 0}
+              disabled={!found.length || (pending > 0 && !entry.stopped)}
               onClick={() => void createPlaylistWith(found, data.title).then((pid) => pid && useTabs.getState().openPlaylist(pid))}
             >
               <Save size={16} /> {tr('link.saveAsPlaylist')}

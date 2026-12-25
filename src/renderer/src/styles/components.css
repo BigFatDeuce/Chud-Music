@@ -238,21 +238,26 @@
   background: var(--accent);
   border-radius: 1px;
   transform-origin: bottom;
-  animation: eqbar 0.9s ease-in-out infinite; /* transform only: no layout per frame */
+  /* A pixel at a time, the three bars at the same instants (delays: whole steps), so 22 pictures a
+     second for them all: moved with each frame of the screen, they cost more than the sound itself. */
+  animation: eqbar 0.45s steps(10, jump-none) infinite alternate;
 }
 .eq-bars i:nth-child(2) {
-  animation-delay: -0.3s;
+  animation-delay: -0.27s;
 }
 .eq-bars i:nth-child(3) {
-  animation-delay: -0.6s;
+  animation-delay: -0.63s;
+}
+[data-effects='reduced'] .eq-bars i {
+  animation-timing-function: steps(5, jump-none);
 }
 .eq-bars.paused i {
   animation: none;
   transform: scaleY(0.3);
 }
 @keyframes eqbar {
-  0%, 100% { transform: scaleY(0.25); }
-  50% { transform: scaleY(1); }
+  from { transform: scaleY(0.25); }
+  to { transform: scaleY(1); }
 }
 [data-effects='off'] .eq-bars i {
   animation: none;

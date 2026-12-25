@@ -1,7 +1,7 @@
 // Files opened individually, tabs, playback, skins, restart. Uses an isolated profile.
 import { copyFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { cleanup, createSuite, elapsed, gotoNav, gotoTab, launch, music, npTitle, secondInstance, shots, sleep, tabLabels, tempDir } from './harness.mjs';
+import { cleanup, createSuite, elapsed, gotoNav, gotoTab, launch, music, npTitle, secondInstance, shots, sleep, tabLabels, tempDir, until } from './harness.mjs';
 
 const t = createSuite('smoke');
 const profile = tempDir('chud-e2e-');
@@ -17,7 +17,7 @@ try {
   // 1 — launched by Windows with a file (double-click in Explorer)
   ({ app, win } = await launch(profile, [f('01 - Minuit Chrome.mp3')]));
   await win.waitForSelector(`.tab.active >> text=${OPENED}`, { timeout: 10000 });
-  await sleep(2500);
+  await until(async () => (await elapsed(win)) >= 1);
   t.check('launch file opens in "Fichiers ouverts"', (await filesTabs()) === 1 && (await rowCount()) === 1);
   t.check('launch file plays automatically', (await npTitle(win)) === 'Minuit Chrome' && (await elapsed(win)) >= 1, `${await npTitle(win)}, badges: ${(await win.locator('.np-badges').allInnerTexts()).join(' ')}, t=${await elapsed(win)}s`);
   t.check('metadata + cover read', (await win.locator('.np-artist').innerText()).includes('Les Cassettes') && (await win.locator('.np-cover img').count()) === 1);
@@ -25,14 +25,21 @@ try {
 
   // 2 — more files double-clicked while playing → forwarded, added to the SAME tab
   // (far enough apart to arrive as two batches: still a single offer to play)
+  // (the same track again at its end: on a loaded computer the two take longer than its 40 s)
+  const plays = () => win.evaluate(() => { const p = window.chudTest.player.getState(); return `${p.current?.title} ${p.status} ${p.ctx?.tabId}`; });
+  await win.evaluate(() => window.chudTest.settings.getState().set({ repeat: 'one' }));
+  const before = await plays();
   const tBefore = await elapsed(win);
+  const startedAt = Date.now();
   await Promise.all([secondInstance(profile, f('Fractale.flac')), sleep(900).then(() => secondInstance(profile, f('Verre Bleu (ALAC).m4a')))]);
   await win.waitForFunction(() => document.querySelectorAll('.page .tl-body .tl-row').length === 3, null, { timeout: 10000 });
   await sleep(800);
   const labels2 = await tabLabels(win);
   t.check('second instance forwards files (no new window)', app.windows().length === 1, labels2.join(' | '));
   t.check('files opened in several times pile up in one tab', (await filesTabs()) === 1 && (await rowCount()) === 3, labels2.join(' | '));
-  t.check('current playback NOT interrupted', (await npTitle(win)) === 'Minuit Chrome' && (await elapsed(win)) > tBefore, `${tBefore}s → ${await elapsed(win)}s`);
+  const wrapped = Date.now() - startedAt > (39 - tBefore) * 1000;
+  t.check('current playback NOT interrupted', (await npTitle(win)) === 'Minuit Chrome' && (await plays()) === before && (wrapped || (await elapsed(win)) > tBefore), `${tBefore}s → ${await elapsed(win)}s`);
+  await win.evaluate(() => window.chudTest.settings.getState().set({ repeat: 'off' }));
   t.check('user offered to play the new files', (await win.locator('.toast >> text=Lire').count()) === 1 && /2/.test(await win.locator('.toast', { hasText: 'Lire' }).innerText()), (await win.locator('.toast').allInnerTexts()).join(' / ').slice(0, 200));
   await win.screenshot({ path: join(shots, '02-second-instance.png') });
 
@@ -43,7 +50,7 @@ try {
 
   // 4 — ALAC goes through FFmpeg
   await win.locator('.tl-row:has-text("Verre Bleu")').locator('.t-title').dblclick();
-  await sleep(2500);
+  await until(async () => (await npTitle(win)) === 'Verre Bleu' && (await elapsed(win)) >= 1);
   t.check('ALAC plays through FFmpeg fallback', (await npTitle(win)) === 'Verre Bleu' && (await win.locator('.np-badges >> text=FFmpeg').count()) === 1 && (await elapsed(win)) >= 1, `${await npTitle(win)}, badges: ${(await win.locator('.np-badges').allInnerTexts()).join(' ')}, t=${await elapsed(win)}s`);
 
   // 5 — the same file opened again is not duplicated
@@ -120,7 +127,7 @@ try {
   console.log(`INFO  memory while playing (working set, all processes): ${totalMb} MB — ${metrics.map((m) => `${m.type}:${m.mb}`).join(', ')}`);
   t.check('memory regression guard (< 1 GB working set)', totalMb < 1024, `${totalMb} MB`);
 
-  const before = await tabLabels(win);
+  const tabsBefore = await tabLabels(win);
   await app.close();
 
   // 8 — restart: tabs come back, the deleted file is flagged instead of breaking anything
@@ -128,7 +135,7 @@ try {
   ({ app, win } = await launch(profile));
   await sleep(1500);
   const after = await tabLabels(win);
-  t.check('tabs restored after restart', JSON.stringify(before) === JSON.stringify(after), after.join(' | '));
+  t.check('tabs restored after restart', JSON.stringify(tabsBefore) === JSON.stringify(after), after.join(' | '));
   t.check('skin restored after restart', (await win.evaluate(() => document.documentElement.dataset.skin)) === 'nocturne');
   t.check('last playback restored (paused) after restart', (await npTitle(win)) !== 'Rien en lecture', await npTitle(win));
   await gotoTab(win, OPENED);

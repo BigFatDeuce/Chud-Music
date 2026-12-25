@@ -78,22 +78,25 @@ export function testOffline(path: string): boolean {
   }
 }
 
-/** What a share is called: \\server\share, a mapped drive, or the mount point. */
+/** Where Linux desktops mount a drive that is plugged in: /run/media/<user>/<name>, /media/<user>/<name>. */
+const PLUGGED = /^(?:\/run)?\/media\/[^/]+\/[^/]+/;
+
+/** What holds the file: \\server\share, a drive (mapped or not), or the mount point. */
 async function shareRoot(path: string): Promise<string> {
   const p = resolve(path);
   if (process.env.CHUD_TEST_OFFLINE && process.env.CHUD_TEST_NETWORK_ROOT) return process.env.CHUD_TEST_NETWORK_ROOT;
   if (process.platform === 'win32') return parse(p).root;
   try {
     const mounts = parseMounts(await readFile('/proc/mounts', 'utf8'));
-    return mounts.find(([m]) => p === m || p.startsWith(m.endsWith('/') ? m : m + '/'))?.[0] ?? '/';
+    return mounts.find(([m]) => p === m || p.startsWith(m.endsWith('/') ? m : m + '/'))?.[0] ?? PLUGGED.exec(p)?.[0] ?? '/';
   } catch {
     return '/';
   }
 }
 
-/** For a file that does not play: is it there, is it on a share, does the share answer? */
-export async function reach(path: string): Promise<{ file: boolean; network: boolean; share: boolean; root: string }> {
-  const [file, network, root] = await Promise.all([reachable(path, 4000), isNetworkFolder(path), shareRoot(path)]);
+/** For a file that does not play: is it there, and does the share or the drive it is on answer? */
+export async function reach(path: string): Promise<{ file: boolean; share: boolean; root: string }> {
+  const [file, root] = await Promise.all([reachable(path, 4000), shareRoot(path)]);
   const share = file || (await reachable(root, 4000));
-  return { file, network, share, root: root.replace(/[\\/]$/, '') || root };
+  return { file, share, root: root.replace(/[\\/]$/, '') || root };
 }

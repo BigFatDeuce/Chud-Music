@@ -10,6 +10,7 @@ function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
 const api: ChudApi = {
   platform: process.platform,
   lang: ipcRenderer.sendSync('i18n:lang') as string,
+  country: ipcRenderer.sendSync('app:country') as string,
   testing: !!process.env.CHUD_TEST_QUIET,
   reload: () => ipcRenderer.send('window:reload'),
   logError: (message) => ipcRenderer.send('log:error', message),
@@ -149,6 +150,7 @@ const api: ChudApi = {
     stop: () => ipcRenderer.invoke('radio:stop'),
     record: (name, dir, from) => ipcRenderer.invoke('radio:record', name, dir, from),
     recordStop: (to) => ipcRenderer.invoke('radio:record-stop', to ?? null),
+    onRecordFailed: (cb) => subscribe('radio:record-failed', cb),
     musicDir: () => ipcRenderer.invoke('radio:music-dir'),
   },
   stats: {

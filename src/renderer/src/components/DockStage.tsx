@@ -163,8 +163,8 @@ function links(t: Track): { label: string; href: string; title: string }[] {
     { label: 'YouTube Music', href: yt, title: tr('links.ytm') },
     { label: tr('links.wikipediaLabel'), href: `https://${tr('links.wikipediaHost')}/w/index.php?search=${q}&go=Go`, title: tr('links.wikipedia') },
     { label: 'Grokipedia', href: `https://grokipedia.com/search?q=${q}`, title: tr('links.grokipedia') },
-    { label: 'Last.fm', href: `https://www.last.fm/fr/music/${encodeURIComponent(plus).replace(/%2B/g, '+')}`, title: tr('links.lastfm') },
-    { label: 'Discogs', href: `https://www.discogs.com/fr/search/?q=${q}&type=artist`, title: tr('links.discogs') },
+    { label: 'Last.fm', href: `https://www.last.fm/music/${encodeURIComponent(plus).replace(/%2B/g, '+')}`, title: tr('links.lastfm') },
+    { label: 'Discogs', href: `https://www.discogs.com/search/?q=${q}&type=artist`, title: tr('links.discogs') },
   ];
 }
 

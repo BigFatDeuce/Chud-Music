@@ -18,10 +18,8 @@ import { useTabs } from '@/store/tabs';
 import { ClearRecent } from './HomePage';
 import { toast } from '@/store/toasts';
 import { albumKey, albumOrder } from '@/lib/album';
-import { artistKey, useLibView, type LibView } from '@/store/libview';
+import { artistKey, useLibView } from '@/store/libview';
 import { locale, tr } from '@shared/i18n';
-
-type View = LibView;
 
 const fold = (s: string) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
 const searchText = (t: Track): string => fold(`${t.title} ${t.artist ?? ''} ${t.album ?? ''} ${t.albumArtist ?? ''} ${t.genre ?? ''}`);
@@ -218,7 +216,7 @@ export function LibraryPage() {
     if (shuffle !== useSettings.getState().shuffle) useSettings.getState().set({ shuffle });
     usePlayer.getState().playFrom('section:library', label, list, shuffle ? Math.floor(Math.random() * list.length) : 0);
   };
-  const total = shown.reduce((s, t) => s + (t.durationSec ?? 0), 0);
+  const total = useMemo(() => shown.reduce((s, t) => s + (t.durationSec ?? 0), 0), [shown]);
 
   if (!loaded) {
     return (

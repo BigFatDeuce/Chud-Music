@@ -1,7 +1,6 @@
-import { net } from 'electron';
 import type { RadioCountry, RadioStation } from '@shared/types';
 import { kvGet, kvSet } from './db';
-import { log } from './log';
+import { USER_AGENT } from './updater';
 import { tr } from '@shared/i18n';
 
 // Internet radio (including FM stations streamed online) from Radio Browser
@@ -14,7 +13,6 @@ import { tr } from '@shared/i18n';
 // metadata, stripped from the audio).
 
 const SERVERS = ['de1', 'de2', 'fi1', 'nl1', 'at1'].map((s) => `https://${s}.api.radio-browser.info`);
-const UA = 'ChudMusic/0.1 (+https://github.com/BigFatDeuce/Chud-Music)';
 const DAY = 24 * 3600 * 1000;
 const PLAYABLE = /^(MP3|AAC|AAC\+|OGG|OPUS|FLAC)$/i;
 
@@ -22,7 +20,7 @@ async function api<T>(path: string): Promise<T> {
   let last: unknown;
   for (const base of SERVERS) {
     try {
-      const res = await fetch(`${base}${path}`, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(10_000) });
+      const res = await fetch(`${base}${path}`, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(10_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return (await res.json()) as T;
     } catch (e) {

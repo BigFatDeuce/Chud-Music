@@ -21,8 +21,8 @@ const regionName = (() => {
 })();
 const collator = new Intl.Collator(locale(), { sensitivity: 'base' });
 const fold = (s: string) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
-/** The user's own country first time (fr-FR → FR). */
-const homeCountry = (navigator.language.split('-')[1] ?? 'FR').toUpperCase();
+/** The person's own country first (the one set in the system). */
+const homeCountry = window.chud.country;
 
 export const toTrack = (s: RadioStation): Track => ({
   id: `radio:${s.id}`,
@@ -67,9 +67,14 @@ export function RadioPage() {
   useEffect(() => {
     setFilter('');
     setFound(null);
-    if (!selected || selected === FAV) return setStations(null);
     setStations(null);
-    window.chud.radio.stations(selected).then(setStations, (e) => setError(String(e?.message ?? e)));
+    setError(null);
+    if (!selected || selected === FAV) return;
+    let live = true;
+    window.chud.radio.stations(selected).then((s) => live && setStations(s), (e) => live && setError(String(e?.message ?? e)));
+    return () => {
+      live = false; // another country was chosen meanwhile
+    };
   }, [selected]);
 
   const named = useMemo(
@@ -81,7 +86,7 @@ export function RadioPage() {
     const w = fold(filter);
     return (list ?? []).filter((s) => !w || fold(`${s.name} ${s.tags.join(' ')}`).includes(w));
   }, [list, filter]);
-  const title = found ? `« ${query} »` : selected === FAV ? tr('radio.favorites') : selected ? regionName(selected, selected) : '';
+  const title = found ? tr('common.quoted', { text: query }) : selected === FAV ? tr('radio.favorites') : selected ? regionName(selected, selected) : '';
   const playingId = current?.source === 'radio' ? current.id : null;
 
   const play = (i: number) => {

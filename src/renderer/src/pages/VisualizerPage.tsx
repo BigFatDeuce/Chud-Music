@@ -54,7 +54,7 @@ export function VisualizerPage() {
         <h1 className="page-title">{tr('section.visualizer')}</h1>
         <div className="empty">
           <div className="empty-art"><AudioWaveform size={64} strokeWidth={1.4} /></div>
-          <h3>WebGL 2 indisponible</h3>
+          <h3>{tr('viz.noWebglTitle')}</h3>
           <p>{tr('viz.noWebgl')}</p>
         </div>
       </div>
@@ -85,6 +85,9 @@ function VisualizerStage() {
   const [presetName, setPresetName] = useState<string | null>(null);
   const history = useRef<string[]>([]);
   const broken = useRef(new Set<string>());
+  const failures = useRef(0);
+  // how many times the graphics driver restarted: the visualiser is made anew
+  const [glLost, setGlLost] = useState(0);
 
   const setViz = useCallback((patch: Partial<typeof settings>) => setSettings({ viz: { ...useSettings.getState().viz, ...patch } }), [setSettings]);
 
@@ -93,7 +96,7 @@ function VisualizerStage() {
     let alive = true;
     loadPresets()
       .then((p) => alive && setPresets(p))
-      .catch((e) => alive && setError(`Presets introuvables (${String(e).slice(0, 80)})`));
+      .catch((e) => alive && setError(tr('viz.noPresets', { error: String(e).slice(0, 80) })));
     return () => {
       alive = false;
     };
@@ -103,6 +106,7 @@ function VisualizerStage() {
     if (!presets || !canvas.current || !stage.current) return;
     let raf = 0;
     let disposed = false;
+    let lost = false;
     const { context, node } = engine.local.tap();
     const el = canvas.current;
     // kept locally: React clears the ref on unmount before this effect's cleanup runs, and a
@@ -120,13 +124,18 @@ function VisualizerStage() {
       // WASM only: preset equations are never compiled with eval
       v = butterchurn.createVisualizer(context, el, { width: w, height: h, pixelRatio: 1, textureRatio: 1, onlyUseWASM: true });
       v.connectAudio(node);
+      v.gl.canvas.addEventListener('webglcontextlost', () => {
+        lost = true;
+        if (!disposed) setTimeout(() => !disposed && setGlLost((n) => n + 1), 1000);
+      });
       viz.current = v;
+      if (window.chud.testing) Object.assign(window, { chudViz: () => viz.current }); // automated tests
       let frames = 0;
       let last = performance.now();
       const bins = new Uint8Array((node as AnalyserNode).frequencyBinCount);
       const loop = (now: number) => {
         raf = requestAnimationFrame(loop);
-        if (document.hidden) return;
+        if (document.hidden || lost) return;
         v.render();
         frames++;
         if (now - last >= 1000) {
@@ -155,12 +164,12 @@ function VisualizerStage() {
       ro.disconnect();
       if (viz.current) {
         viz.current.disconnectAudio(node);
-        viz.current.loseGLContext(); // free the GPU memory now, not at the next GC
+        if (!lost) viz.current.loseGLContext(); // free the GPU memory now, not at the next GC
         viz.current = null;
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [presets]);
+  }, [presets, glLost]);
 
   /** Next/previous name, alphabetical or random, skipping presets that failed to compile. */
   const pick = (dir: 1 | -1): string => {
@@ -183,12 +192,19 @@ function VisualizerStage() {
       if (!v || !presets?.[name]) return;
       try {
         await v.loadPreset(presets[name]!, blend);
+        failures.current = 0;
         setPresetName(name);
         if (remember) history.current = [...history.current.slice(-49), name];
         setViz({ preset: name });
       } catch {
-        broken.current.add(name); // some community presets do not compile: skip them
-        void show(pick(1), blend, remember);
+        // some community presets do not compile: skip them (many in a row: the graphics are at fault)
+        if (viz.current !== v) return; // the page was left, or draws anew
+        broken.current.add(name);
+        if (++failures.current < 20) void show(pick(1), blend, remember);
+        else {
+          failures.current = 0;
+          broken.current.clear();
+        }
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

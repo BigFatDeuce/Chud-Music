@@ -5,6 +5,7 @@ import { replayGainFactor } from '@shared/replaygain';
 import { playerMachine, playerStatus, type PlayerEvent, type PlayerPhase, type PlayerStatus } from '@shared/machines';
 import { engine } from '@/audio/engine';
 import { YT_BLOCKED } from '@/audio/youtube';
+import { errorText } from '@/lib/format';
 import { useSettings } from './settings';
 import { OPENED_TAB, useTabs } from './tabs';
 import { toast } from './toasts';
@@ -47,6 +48,8 @@ interface PlayerState {
   transcoded: boolean;
   /** Position to resume from after a restart (nothing loaded yet). */
   resumeAt: number;
+  /** Where the track on its way will start, until the engine holds it (its clock is still the previous one's). */
+  startsAt: number | null;
   resume: Record<string, { trackId: string; time: number }>;
   playFrom(tabId: string, label: string, tracks: Track[], index: number, startAt?: number): void;
   resumeTab(tabId: string, label: string, tracks: Track[]): void;
@@ -142,9 +145,20 @@ const SHARE_RETRIES = [1000, 2000, 4000, 8000, 15_000];
 const STALL_MS = 15_000;
 /** A second click right after the one that started a load is a double click, not "cancel". */
 const CANCEL_AFTER_MS = 500;
+/** A station that was being heard and stops was cut off: tuned in again after these waits (ms). */
+const RETUNES = [500, 2000, 4000, 8000, 15_000];
+/** The station heard since it was chosen, and how many times it was cut off lately. */
+let heard: string | null = null;
+let cuts = 0;
 
 /** A YouTube track is the current one and playback is not at rest: its player shows. */
 export const isYtLive = (s: { current: Track | null; status: PlayerStatus }): boolean => s.current?.source === 'youtube' && s.status !== 'idle';
+
+/** Where the current track is (s). At rest the engine holds nothing; while one is on its way, still the previous one. */
+function placeNow(): number {
+  const { status, resumeAt, startsAt } = usePlayer.getState();
+  return status === 'idle' ? resumeAt : startsAt ?? engine.currentTime;
+}
 
 /** Set by the store below: the next track may have changed (`force`: prepare it again anyway). */
 let replan: (force: boolean) => void = () => {};
@@ -170,7 +184,9 @@ export const usePlayer = create<PlayerState>((set, get) => {
     const gen = ++generation;
     pendingStart = startAt;
     loadAt = performance.now();
-    go('LOAD', { current: track, fromQueue: !!explicit, duration: track.durationSec ?? 0, transcoded: false, resumeAt: 0 });
+    if (track.id !== heard) heard = null;
+    cuts = 0;
+    go('LOAD', { current: track, fromQueue: !!explicit, duration: track.durationSec ?? 0, transcoded: false, resumeAt: 0, startsAt: startAt });
     listened = 0;
     counted = false;
     updateMediaSession(track);
@@ -196,7 +212,7 @@ export const usePlayer = create<PlayerState>((set, get) => {
         saveSnapshot();
       } catch (e) {
         if (gen !== generation) return;
-        fail(track, tr('play.radioDead'), gen);
+        if (!tuneAgain()) fail(track, tr('play.radioDead'), gen);
       }
       return;
     }
@@ -208,12 +224,12 @@ export const usePlayer = create<PlayerState>((set, get) => {
       const gain = await gainOf(track, 250);
       if (gen !== generation) return;
       set({ transcoded: src.transcoded });
-      await engine.loadLocal(src.url, startAt, gain);
+      await engine.loadLocal(src.url, pendingStart, gain); // (the seek bar may have moved meanwhile)
       saveSnapshot();
     } catch (e) {
       if (gen !== generation) return;
-      if (await waitForShare(track, startAt, gen)) return;
-      if (gen === generation) fail(track, e instanceof Error ? e.message : String(e), gen);
+      if (await waitForShare(track, pendingStart, gen)) return;
+      if (gen === generation) fail(track, errorText(e), gen);
     }
   }
 
@@ -230,15 +246,15 @@ export const usePlayer = create<PlayerState>((set, get) => {
   }
 
   /**
-   * A file that does not open: is it its network share that does not answer? If so, playback
-   * waits for it and goes on where it was (cancelled by play/pause or another track). False: the
-   * share is there (or it is not one): the file itself is the problem.
+   * A file that does not open: is it its network share that does not answer, or its drive that is
+   * unplugged? If so, playback waits for it and goes on where it was (cancelled by play/pause or
+   * another track). False: the share or the drive is there, the file itself is the problem.
    */
   async function waitForShare(track: Track, at: number, gen: number): Promise<boolean> {
     if (track.source !== 'local' || !track.path) return false;
     let r = await window.chud.media.reach(track.path);
     if (gen !== generation) return true;
-    if (!r.network || r.share) return false;
+    if (r.share) return false;
     // at rest for the engine, "loading" for the interface
     const wait = ++generation;
     pendingStart = at;
@@ -260,8 +276,26 @@ export const usePlayer = create<PlayerState>((set, get) => {
     // the track stays the current one, where it was: play tries again
     generation++;
     engine.stop();
-    go('CANCEL', { resumeAt: at });
+    go('CANCEL', { resumeAt: at, startsAt: null });
     toast({ kind: 'error', title: tr('net.gaveUp', { name: r.root }), body: tr('net.check') });
+    return true;
+  }
+
+  /**
+   * A live station has no end: when one that was being heard stops, its connection was cut (the
+   * network, its server). False: it was never heard, or was tuned in again enough times.
+   */
+  function tuneAgain(): boolean {
+    const { current, fromQueue } = get();
+    if (current?.source !== 'radio' || heard !== current.id || cuts >= RETUNES.length) return false;
+    const n = cuts + 1;
+    const gen = ++generation;
+    go('LOAD');
+    setTimeout(() => {
+      if (gen !== generation) return; // cancelled, or something else was chosen
+      void start(0, false, fromQueue ? current : undefined);
+      cuts = n;
+    }, RETUNES[cuts]);
     return true;
   }
 
@@ -274,13 +308,12 @@ export const usePlayer = create<PlayerState>((set, get) => {
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** `keep`: the track itself is fine (YouTube refused the connection): not marked unavailable. */
-  function fail(track: Track, message: string, gen: number, keep = false): void {
+  function fail(track: Track, problem: string, gen: number, keep = false): void {
     if (gen !== generation) return;
     // once per track: the audio element's error and the refused play() both end up here
     if (!go('FAIL')) return;
     const ctx = get().ctx;
     failures++;
-    const problem = message.replace(/^Error invoking remote method '[^']+': Error: /, '');
     if (!keep) useTabs.getState().patchTrack(track.id, { available: false, problem });
     if (ctx && !keep) set({ ctx: { ...ctx, tracks: ctx.tracks.map((t) => (t.id === track.id ? { ...t, available: false, problem } : t)) } });
     // what can be done about it, when that is known
@@ -294,7 +327,7 @@ export const usePlayer = create<PlayerState>((set, get) => {
   function stopAll(): void {
     generation++;
     engine.stop();
-    go('STOP');
+    go('STOP', { startsAt: null });
   }
 
   /**
@@ -306,12 +339,12 @@ export const usePlayer = create<PlayerState>((set, get) => {
     if (!playerMachine.can(phase, 'CANCEL') || performance.now() - loadAt < CANCEL_AFTER_MS) return;
     generation++;
     engine.stop();
-    go('CANCEL', { resumeAt: pendingStart });
+    go('CANCEL', { resumeAt: pendingStart, startsAt: null });
   }
 
   function rememberCurrent(): void {
     const { ctx, current, fromQueue } = get();
-    if (ctx && current && !fromQueue) set({ resume: { ...get().resume, [ctx.tabId]: { trackId: trackKey(current), time: engine.currentTime } } });
+    if (ctx && current && !fromQueue) set({ resume: { ...get().resume, [ctx.tabId]: { trackId: trackKey(current), time: placeNow() } } });
   }
 
   /** What comes next; `auto` = at the end of the track (repeat). The up-next queue always goes first. */
@@ -372,7 +405,7 @@ export const usePlayer = create<PlayerState>((set, get) => {
   function rest(n: Next): void {
     generation++;
     engine.stop();
-    go('STOP', { ...patchFor(n), resumeAt: 0, duration: nextTrack(n)?.durationSec ?? get().duration });
+    go('STOP', { ...patchFor(n), resumeAt: 0, startsAt: null, duration: nextTrack(n)?.durationSec ?? get().duration });
     saveSnapshot();
   }
 
@@ -438,7 +471,7 @@ export const usePlayer = create<PlayerState>((set, get) => {
 
   engine.on((e) => {
     if (e.type === 'load') {
-      go('HANDOVER');
+      go('HANDOVER', { startsAt: null });
       return;
     }
     // While the chosen track is being prepared the engine still holds the previous one: what it
@@ -450,11 +483,12 @@ export const usePlayer = create<PlayerState>((set, get) => {
     if (e.type === 'waiting') stallTimer = setTimeout(() => void checkStall(), STALL_MS);
     if (e.type === 'playing') {
       if (go('PLAYING')) failures = 0;
+      if (get().current?.source === 'radio') heard = get().current!.id;
     } else if (e.type === 'paused') {
       if (go('PAUSED')) saveSnapshot();
     } else if (e.type === 'duration') set({ duration: e.duration });
     else if (e.type === 'ended') {
-      if (playerMachine.can(phase, 'ENDED')) advance(true);
+      if (playerMachine.can(phase, 'ENDED') && !tuneAgain()) advance(true);
     } else if (e.type === 'error') {
       const { current, transcoded } = get();
       if (!current || !playerMachine.can(phase, 'FAIL')) return;
@@ -467,7 +501,7 @@ export const usePlayer = create<PlayerState>((set, get) => {
         void waitForShare(current, at, gen).then((waiting) => {
           if (!waiting && gen === generation) fail(current, e.code === MediaError.MEDIA_ERR_DECODE ? tr('play.damaged') : e.message || tr('err.playback'), gen);
         });
-      } else fail(current, current.source === 'radio' ? tr('play.radioDead') : e.message, generation);
+      } else if (!tuneAgain()) fail(current, current.source === 'radio' ? tr('play.radioDead') : e.message, generation);
     }
     if (navigator.mediaSession) navigator.mediaSession.playbackState = get().status === 'playing' ? 'playing' : 'paused';
   });
@@ -487,6 +521,7 @@ export const usePlayer = create<PlayerState>((set, get) => {
     duration: 0,
     transcoded: false,
     resumeAt: 0,
+    startsAt: null,
     resume: {},
 
     playFrom(tabId, label, tracks, index, startAt = 0) {
@@ -600,10 +635,10 @@ export const usePlayer = create<PlayerState>((set, get) => {
     next: () => advance(false),
 
     prev() {
-      const { ctx, fromQueue, current } = get();
+      const { ctx, fromQueue, current, seek } = get();
       // a station: always the previous station (going back in time is the seek bar's job)
-      if ((engine.currentTime > 3 && current?.source !== 'radio') || !ctx) {
-        engine.seek(0);
+      if ((placeNow() > 3 && current?.source !== 'radio') || !ctx) {
+        seek(0);
         return;
       }
       if (fromQueue) {
@@ -611,7 +646,7 @@ export const usePlayer = create<PlayerState>((set, get) => {
         return;
       }
       if (ctx.pos === 0) {
-        engine.seek(0);
+        seek(0);
         return;
       }
       set({ ctx: { ...ctx, pos: ctx.pos - 1 } });
@@ -619,7 +654,9 @@ export const usePlayer = create<PlayerState>((set, get) => {
     },
 
     seek(sec) {
-      if (get().status === 'idle') set({ resumeAt: Math.max(0, sec) });
+      const at = Math.max(0, sec);
+      if (get().status === 'idle') set({ resumeAt: at });
+      else if (get().startsAt !== null) set({ startsAt: (pendingStart = at) }); // it will start from there
       else engine.seek(sec);
     },
 
@@ -663,6 +700,7 @@ setInterval(() => {
   const { status, current, duration, ctx } = usePlayer.getState();
   if (status !== 'playing' || !current) return;
   listened++;
+  if (listened === 30) cuts = 0; // on the air again for good
   if (!counted && current.source !== 'radio' && listened >= Math.min(30, Math.max(1, (duration || 60) / 2))) {
     counted = true;
     void window.chud.history.record(current, ctx?.label ?? '').then(() => notePlayed(current.id), () => {});
@@ -748,10 +786,9 @@ async function fillContext(part: PlayContext): Promise<void> {
 }
 
 function saveSnapshot(): void {
-  const { ctx, upNext, current, fromQueue, status, resumeAt } = usePlayer.getState();
+  const { ctx, upNext, current, fromQueue } = usePlayer.getState();
   if (!ctx || ctx.tracks === filling) return;
-  // at rest, nothing is in the engine: the place is the one kept for later
-  const time = status === 'idle' ? resumeAt : engine.currentTime;
+  const time = placeNow();
   const queued = fromQueue ? current : null;
   if (saved && saved.tracks === ctx.tracks && saved.order === ctx.order && saved.tabId === ctx.tabId && saved.label === ctx.label && saved.upNext === upNext && saved.queued?.id === queued?.id) {
     void window.chud.player.savePosition(ctx.pos, time);
@@ -842,9 +879,11 @@ function updateMediaSession(t: Track): void {
 }
 
 if (navigator.mediaSession) {
+  // "play" never pauses, "pause" never plays: a headset taken off sends "pause" even at rest
   const p = () => usePlayer.getState();
-  navigator.mediaSession.setActionHandler('play', () => p().toggle());
-  navigator.mediaSession.setActionHandler('pause', () => p().toggle());
+  const active = () => p().status === 'playing' || p().status === 'loading';
+  navigator.mediaSession.setActionHandler('play', () => void (!active() && p().toggle()));
+  navigator.mediaSession.setActionHandler('pause', () => void (active() && p().toggle()));
   navigator.mediaSession.setActionHandler('nexttrack', () => p().next());
   navigator.mediaSession.setActionHandler('previoustrack', () => p().prev());
   navigator.mediaSession.setActionHandler('seekto', (d) => d.seekTime != null && p().seek(d.seekTime));

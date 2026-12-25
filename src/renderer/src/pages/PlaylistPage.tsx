@@ -1,8 +1,9 @@
 import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import { CopyX, Download, FilePlus2, FolderPlus, HardDrive, ImageOff, ImagePlus, Link2, ListChecks, ListMusic, MoreHorizontal, Pause, Pencil, Play, Search, Shuffle, Sparkles, Trash2, X } from 'lucide-react';
-import type { PlaylistSummary, Track } from '@shared/types';
-import { fmtTotal } from '@/lib/format';
+import type { PlaylistSummary } from '@shared/types';
+import { errorText, fmtTotal } from '@/lib/format';
+import { exportPlaylists } from '@/lib/playlist-files';
 import { usePlaylists } from '@/store/playlists';
 import { usePlayer } from '@/store/player';
 import { useSettings } from '@/store/settings';
@@ -86,13 +87,12 @@ export async function removeDuplicates(p: PlaylistSummary): Promise<void> {
   toast({ title: tr('pl.dupesDone', { n: dupes.length }) });
 }
 
-const problemOf = (e: unknown) => (e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : String(e));
 
 export async function changeCover(p: PlaylistSummary): Promise<void> {
   try {
     if (await window.chud.playlists.setCover(p.id)) toast({ title: tr('pl.coverChanged'), body: p.name });
   } catch (e) {
-    toast({ kind: 'error', title: tr('pl.coverFailed'), body: problemOf(e) });
+    toast({ kind: 'error', title: tr('pl.coverFailed'), body: errorText(e) });
   }
 }
 
@@ -141,7 +141,7 @@ export function playlistMenu(p: PlaylistSummary): MenuItem[] {
     {
       label: tr('pl.export'),
       icon: <Download size={15} />,
-      onSelect: () => void window.chud.playlists.exportOne(p.id).then((f) => f && toast({ title: tr('pl.exported'), body: f })),
+      onSelect: () => void exportPlaylists(p.id),
     },
     { separator: true },
     { label: tr('common.deleteEllipsis'), icon: <Trash2 size={15} />, danger: true, onSelect: () => void deletePlaylist(p) },
@@ -301,10 +301,11 @@ function PlaylistDropEmpty({ playlistId }: { playlistId: number }) {
     setBusy(tr('link.reading'));
     try {
       const r = await importLinkIntoPlaylist(playlistId, text, (done, total) => setBusy(tr('link.matchingN', { n: done, total })));
-      if (r.added) toast({ title: tr('pl.linkAdded', { n: r.added }), body: r.missed ? tr('pl.linkMissed', { n: r.missed }) : r.title });
+      if (r.stopped) toast({ kind: 'error', title: r.added ? tr('pl.linkAdded', { n: r.added }) : tr('link.failed'), body: tr('link.stopped', { error: r.stopped }) });
+      else if (r.added) toast({ title: tr('pl.linkAdded', { n: r.added }), body: r.missed ? tr('pl.linkMissed', { n: r.missed }) : r.title });
       else toast({ kind: 'error', title: tr('link.emptyPlaylist') });
     } catch (e) {
-      toast({ kind: 'error', title: tr('link.failed'), body: e instanceof Error ? e.message : String(e) });
+      toast({ kind: 'error', title: tr('link.failed'), body: errorText(e) });
     } finally {
       setBusy(null);
       setLink('');
